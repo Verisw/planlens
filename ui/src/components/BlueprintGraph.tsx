@@ -12,6 +12,7 @@ import {
   type ChangedFileInfo,
   HUMAN_STATE_META,
   type HumanNodeState,
+  loadPreferredRunnerModel,
   type NodeSignoff,
   type ReconciledNode,
   type RequirementRequest,
@@ -19,6 +20,7 @@ import {
   type ReviewDecision,
   type ReworkDetail,
   type RunnerInfo,
+  savePreferredRunnerModel,
 } from "../types";
 import {
   AlertTriangleIcon,
@@ -659,6 +661,7 @@ export const BlueprintGraph: React.FC<BlueprintGraphProps> = ({
   const [archiving, setArchiving] = useState(false);
   const [synthRunners, setSynthRunners] = useState<RunnerInfo[]>([]);
   const [selectedSynthRunner, setSelectedSynthRunner] = useState<string>("");
+  const [selectedSynthModel, setSelectedSynthModel] = useState<string>("");
   const [synthesizing, setSynthesizing] = useState(false);
   const [synthError, setSynthError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -720,15 +723,32 @@ export const BlueprintGraph: React.FC<BlueprintGraphProps> = ({
     };
   }, [showRoughBanner, apiBase]);
 
+  const selectedSynthRunnerInfo = synthRunners.find((r) => r.id === selectedSynthRunner);
+
+  useEffect(() => {
+    if (!selectedSynthRunnerInfo?.supportsModelSelection) {
+      setSelectedSynthModel("");
+      return;
+    }
+    setSelectedSynthModel(loadPreferredRunnerModel(selectedSynthRunnerInfo.id));
+  }, [selectedSynthRunnerInfo]);
+
   const handleSynthesize = async () => {
     if (synthesizing || !selectedSynthRunner) return;
     setSynthesizing(true);
     setSynthError(null);
+    const effectiveModel = selectedSynthRunnerInfo?.supportsModelSelection
+      ? selectedSynthModel.trim()
+      : "";
     try {
       const res = await fetch(`${apiBase}/api/blueprint/synthesize`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ runnerId: selectedSynthRunner, locale }),
+        body: JSON.stringify({
+          runnerId: selectedSynthRunner,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          locale,
+        }),
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => null)) as {
@@ -736,9 +756,12 @@ export const BlueprintGraph: React.FC<BlueprintGraphProps> = ({
         } | null;
         throw new Error(body?.error ?? `HTTP ${res.status}`);
       }
+      if (selectedSynthRunnerInfo?.supportsModelSelection) {
+        savePreferredRunnerModel(selectedSynthRunner, effectiveModel);
+      }
       const label =
         synthRunners.find((r) => r.id === selectedSynthRunner)?.label ?? selectedSynthRunner;
-      onSynthesizeTriggered?.(label);
+      onSynthesizeTriggered?.(`${label}${effectiveModel ? ` (${effectiveModel})` : ""}`);
     } catch (err: unknown) {
       setSynthError(err instanceof Error ? err.message : t.unknownError);
     } finally {
@@ -1090,6 +1113,29 @@ export const BlueprintGraph: React.FC<BlueprintGraphProps> = ({
                 ))}
               </select>
             )}
+            {selectedSynthRunnerInfo?.supportsModelSelection &&
+              (selectedSynthRunnerInfo.models?.length ?? 0) > 0 && (
+                <select
+                  value={selectedSynthModel}
+                  onChange={(e) => {
+                    setSelectedSynthModel(e.target.value);
+                    savePreferredRunnerModel(selectedSynthRunner, e.target.value);
+                  }}
+                  aria-label={t.runnerModelLabel}
+                  className="caption-4 max-w-[180px] rounded-lg border border-[var(--pl-badge-warn-border)] bg-[var(--pl-surface-elevated)] px-2 py-1.5 text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                >
+                  <option value="">{t.runnerModelDefaultOption}</option>
+                  {(selectedSynthRunnerInfo.models ?? []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                  {selectedSynthModel &&
+                    !(selectedSynthRunnerInfo.models ?? []).some(
+                      (m) => m.id === selectedSynthModel,
+                    ) && <option value={selectedSynthModel}>{selectedSynthModel}</option>}
+                </select>
+              )}
             <button
               type="button"
               disabled={synthesizing || !selectedSynthRunner}

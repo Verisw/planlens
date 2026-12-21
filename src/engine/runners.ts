@@ -14,6 +14,13 @@ export type RequirementStatus = "queued" | "dispatched" | "running" | "done" | "
 
 export type RequirementRelationType = "auto" | "extends" | "depends" | "fixes" | "parallel";
 
+export interface RunnerModelOption {
+  id: string;
+  label: string;
+  description?: string;
+  isDefault?: boolean;
+}
+
 export interface RequirementRequest {
   id: string;
   targetNodeId?: string;
@@ -24,6 +31,7 @@ export interface RequirementRequest {
   relationNote?: string;
   runnerId: string;
   runnerLabel: string;
+  model?: string;
   status: RequirementStatus;
   createdAt: string;
   updatedAt: string;
@@ -47,6 +55,8 @@ export interface RunnerInfo {
   bin?: string;
   resolvedPath?: string;
   description: string;
+  supportsModelSelection?: boolean;
+  models?: RunnerModelOption[];
 }
 
 export interface CustomRunnerConfig {
@@ -54,13 +64,65 @@ export interface CustomRunnerConfig {
   label: string;
   bin: string;
   argsTemplate: string[];
+  modelArgsTemplate?: string[];
+  models?: RunnerModelOption[];
   description?: string;
 }
 
 export interface ResolvedRunner extends RunnerInfo {
   argsTemplate?: string[];
+  modelArgsTemplate?: string[];
   orcaAgent?: string;
 }
+
+export function validateModelId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw new Error("model must be a string");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  if (trimmed.length > 160) {
+    throw new Error("model must be at most 160 characters");
+  }
+  if (trimmed.startsWith("-")) {
+    throw new Error("model must not start with '-'");
+  }
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new Error("model must not contain control characters");
+  }
+  return trimmed;
+}
+
+const DEFAULT_MODELS_BY_AGENT: Record<string, RunnerModelOption[]> = {
+  claude: [
+    { id: "sonnet", label: "Claude Sonnet", isDefault: true },
+    { id: "opus", label: "Claude Opus" },
+    { id: "haiku", label: "Claude Haiku" },
+    { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+    { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+  ],
+  codex: [
+    { id: "gpt-5.4", label: "GPT-5.4", isDefault: true },
+    { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
+    { id: "o3", label: "o3" },
+    { id: "o4-mini", label: "o4-mini" },
+  ],
+  gemini: [
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", isDefault: true },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+  ],
+  antigravity: [
+    { id: "gemini-pro", label: "Gemini Pro", isDefault: true },
+    { id: "gemini-flash", label: "Gemini Flash" },
+  ],
+};
+
+const CLI_RUNNER_TO_ORCA_AGENT: Record<string, string> = {
+  claude: "claude",
+  codex: "codex",
+  agy: "antigravity",
+};
 
 const MAX_REQUESTS = 50;
 const MAX_OUTPUT_TAIL = 4000;
@@ -78,13 +140,17 @@ const BUILTIN_CLI_RUNNERS: CustomRunnerConfig[] = [
     label: "Claude Code",
     bin: "claude",
     argsTemplate: ["-p", "{{prompt}}"],
+    modelArgsTemplate: ["--model", "{{model}}"],
+    models: DEFAULT_MODELS_BY_AGENT.claude,
     description: "Run claude -p in background inside this workspace",
   },
   {
     id: "codex",
     label: "Codex CLI",
     bin: "codex",
-    argsTemplate: ["exec", "{{prompt}}"],
+    argsTemplate: ["exec", "{{model_args}}", "{{prompt}}"],
+    modelArgsTemplate: ["--model", "{{model}}"],
+    models: DEFAULT_MODELS_BY_AGENT.codex,
     description: "Run codex exec in background inside this workspace",
   },
   {
@@ -92,6 +158,8 @@ const BUILTIN_CLI_RUNNERS: CustomRunnerConfig[] = [
     label: "Antigravity (agy)",
     bin: "agy",
     argsTemplate: ["-p", "{{prompt}}"],
+    modelArgsTemplate: ["--model", "{{model}}"],
+    models: DEFAULT_MODELS_BY_AGENT.antigravity,
     description: "Run agy -p in background inside this workspace",
   },
   {
@@ -99,6 +167,8 @@ const BUILTIN_CLI_RUNNERS: CustomRunnerConfig[] = [
     label: "Gemini CLI",
     bin: "gemini",
     argsTemplate: ["-p", "{{prompt}}"],
+    modelArgsTemplate: ["--model", "{{model}}"],
+    models: DEFAULT_MODELS_BY_AGENT.gemini,
     description: "Run gemini -p in background inside this workspace",
   },
 ];
@@ -164,11 +234,49 @@ function loadCustomRunnerFile(filePath: string): CustomRunnerConfig[] {
       ) {
         continue;
       }
+      let modelArgsTemplate: string[] | undefined;
+      if (
+        Array.isArray(rec.modelArgsTemplate) &&
+        rec.modelArgsTemplate.every((arg) => typeof arg === "string")
+      ) {
+        modelArgsTemplate = rec.modelArgsTemplate;
+      }
+      let models: RunnerModelOption[] | undefined;
+      if (Array.isArray(rec.models)) {
+        const parsedModels: RunnerModelOption[] = [];
+        const seenIds = new Set<string>();
+        for (const m of rec.models) {
+          if (typeof m === "string") {
+            const id = m.trim();
+            if (!id || seenIds.has(id)) continue;
+            seenIds.add(id);
+            parsedModels.push({ id, label: id });
+          } else if (typeof m === "object" && m !== null) {
+            const mr = m as Record<string, unknown>;
+            const id = typeof mr.id === "string" ? mr.id.trim() : "";
+            if (!id || seenIds.has(id)) continue;
+            seenIds.add(id);
+            const label =
+              typeof mr.label === "string" && mr.label.trim().length > 0 ? mr.label.trim() : id;
+            parsedModels.push({
+              id,
+              label,
+              ...(typeof mr.description === "string" && mr.description.trim().length > 0
+                ? { description: mr.description.trim() }
+                : {}),
+              ...(mr.isDefault === true ? { isDefault: true } : {}),
+            });
+          }
+        }
+        if (parsedModels.length > 0) models = parsedModels;
+      }
       parsed.push({
         id: rec.id.trim(),
         label: rec.label.trim(),
         bin: rec.bin.trim(),
         argsTemplate: rec.argsTemplate,
+        ...(modelArgsTemplate !== undefined ? { modelArgsTemplate } : {}),
+        ...(models ? { models } : {}),
         ...(typeof rec.description === "string" && rec.description.trim().length > 0
           ? { description: rec.description.trim() }
           : {}),
@@ -185,14 +293,21 @@ function resolveAllRunners(
   terminalWaiterCount: number,
   orcaAvailable = false,
   locale: "zh" | "en" = "zh",
+  orcaModelsByAgent?: Record<string, RunnerModelOption[]>,
 ): ResolvedRunner[] {
   const isZh = locale === "zh";
+  const pickOrcaModels = (agent: string): RunnerModelOption[] => {
+    const live = orcaModelsByAgent?.[agent];
+    if (live && live.length > 0) return live;
+    return DEFAULT_MODELS_BY_AGENT[agent] ?? [];
+  };
   const runners: ResolvedRunner[] = [
     {
       id: "attached-terminal",
       label: isZh ? "当前挂载终端" : "Attached Terminal",
       kind: "terminal",
       available: terminalWaiterCount > 0,
+      supportsModelSelection: false,
       description:
         terminalWaiterCount > 0
           ? isZh
@@ -212,6 +327,8 @@ function resolveAllRunners(
         kind: "orca",
         orcaAgent: "claude",
         available: true,
+        supportsModelSelection: true,
+        models: pickOrcaModels("claude"),
         description: "Launch Claude Code inside this worktree via Orca",
       },
       {
@@ -220,6 +337,8 @@ function resolveAllRunners(
         kind: "orca",
         orcaAgent: "codex",
         available: true,
+        supportsModelSelection: true,
+        models: pickOrcaModels("codex"),
         description: "Launch Codex CLI inside this worktree via Orca",
       },
       {
@@ -228,6 +347,8 @@ function resolveAllRunners(
         kind: "orca",
         orcaAgent: "antigravity",
         available: true,
+        supportsModelSelection: true,
+        models: pickOrcaModels("antigravity"),
         description: "Launch Antigravity inside this worktree via Orca",
       },
     );
@@ -235,20 +356,30 @@ function resolveAllRunners(
 
   // Merge built-in + global custom + workspace custom (later overrides by id)
   const cliMap = new Map<string, CustomRunnerConfig>();
+  const customModelsOverride = new Set<string>();
   for (const r of BUILTIN_CLI_RUNNERS) {
     cliMap.set(r.id, r);
   }
   for (const r of loadCustomRunnerFile(getGlobalRunnersPath())) {
     if (r.id === "attached-terminal" || r.id === "inbox-only") continue;
     cliMap.set(r.id, r);
+    if (r.models && r.models.length > 0) customModelsOverride.add(r.id);
   }
   for (const r of loadCustomRunnerFile(path.join(cwd, ".planlens", "runners.json"))) {
     if (r.id === "attached-terminal" || r.id === "inbox-only") continue;
     cliMap.set(r.id, r);
+    if (r.models && r.models.length > 0) customModelsOverride.add(r.id);
   }
 
   for (const cfg of cliMap.values()) {
     const resolvedPath = resolveExecutable(cfg.bin);
+    const supportsModelSelection = !(cfg.modelArgsTemplate && cfg.modelArgsTemplate.length === 0);
+    const mappedAgent = CLI_RUNNER_TO_ORCA_AGENT[cfg.id];
+    const liveModels =
+      !customModelsOverride.has(cfg.id) && mappedAgent
+        ? orcaModelsByAgent?.[mappedAgent]
+        : undefined;
+    const models = liveModels && liveModels.length > 0 ? liveModels : (cfg.models ?? []);
     runners.push({
       id: cfg.id,
       label: cfg.label,
@@ -257,6 +388,9 @@ function resolveAllRunners(
       bin: cfg.bin,
       ...(resolvedPath ? { resolvedPath } : {}),
       argsTemplate: cfg.argsTemplate,
+      modelArgsTemplate: cfg.modelArgsTemplate ?? ["--model", "{{model}}"],
+      supportsModelSelection,
+      ...(supportsModelSelection && models.length > 0 ? { models } : {}),
       description: cfg.description ?? `Run ${cfg.bin} in background`,
     });
   }
@@ -266,6 +400,7 @@ function resolveAllRunners(
     label: isZh ? "仅存需求箱" : "Inbox Only",
     kind: "inbox",
     available: true,
+    supportsModelSelection: false,
     description: "Save structured prompt to .planlens/ without spawning a process",
   });
 
@@ -277,9 +412,10 @@ export function listAvailableRunners(
   terminalWaiterCount: number,
   orcaAvailable = false,
   locale: "zh" | "en" = "zh",
+  orcaModelsByAgent?: Record<string, RunnerModelOption[]>,
 ): RunnerInfo[] {
-  return resolveAllRunners(cwd, terminalWaiterCount, orcaAvailable, locale).map(
-    ({ argsTemplate: _args, orcaAgent: _oa, ...info }) => info,
+  return resolveAllRunners(cwd, terminalWaiterCount, orcaAvailable, locale, orcaModelsByAgent).map(
+    ({ argsTemplate: _args, modelArgsTemplate: _mArgs, orcaAgent: _oa, ...info }) => info,
   );
 }
 
@@ -289,8 +425,9 @@ export function resolveRunnerById(
   terminalWaiterCount: number,
   orcaAvailable = false,
   locale: "zh" | "en" = "zh",
+  orcaModelsByAgent?: Record<string, RunnerModelOption[]>,
 ): ResolvedRunner | undefined {
-  return resolveAllRunners(cwd, terminalWaiterCount, orcaAvailable, locale).find(
+  return resolveAllRunners(cwd, terminalWaiterCount, orcaAvailable, locale, orcaModelsByAgent).find(
     (r) => r.id === runnerId,
   );
 }
@@ -700,6 +837,7 @@ export function buildRequirementPrompt(params: {
       `- **Project:** ${blueprint.title}`,
       `- **Relation:** ${relLabel} (\`${relationMeta.resolvedType}\`)${request.relationNote?.trim() ? ` · ${request.relationNote.trim()}` : ""}`,
       `- **Runner:** ${request.runnerLabel} (\`${request.runnerId}\`)`,
+      ...(request.model ? [`- **Model:** \`${request.model}\``] : []),
       ...(effectiveContextHash ? [`- **Context-Rev:** \`${effectiveContextHash}\``] : []),
       "",
       "## Expected Outcome / Acceptance Criteria",
@@ -735,6 +873,7 @@ export function buildRequirementPrompt(params: {
     `- **所属项目：** ${blueprint.title}`,
     `- **关系类型：** ${relLabel} (\`${relationMeta.resolvedType}\`)${request.relationNote?.trim() ? ` · ${request.relationNote.trim()}` : ""}`,
     `- **执行器：** ${request.runnerLabel} (\`${request.runnerId}\`)`,
+    ...(request.model ? [`- **模型：** \`${request.model}\``] : []),
     ...(effectiveContextHash ? [`- **上下文基线版本：** \`${effectiveContextHash}\``] : []),
     "",
     "## 期望看到的结果 / 验收标准",
@@ -782,9 +921,10 @@ export function buildNodeDispatchPrompt(params: {
   extraInstruction?: string;
   contextPacket?: CompiledContextPacket;
   contextHash?: string;
+  model?: string;
   locale?: "zh" | "en";
 }): string {
-  const { blueprint, node, extraInstruction, contextPacket, contextHash } = params;
+  const { blueprint, node, extraInstruction, contextPacket, contextHash, model } = params;
   const isZh = (params.locale ?? "zh") === "zh";
 
   if (!isZh) {
@@ -793,6 +933,7 @@ export function buildNodeDispatchPrompt(params: {
       "",
       `- **Node ID:** \`${node.id}\``,
       `- **Project:** ${blueprint.title}`,
+      ...(model ? [`- **Model:** \`${model}\``] : []),
       ...(contextHash ? [`- **Context-Rev:** \`${contextHash}\``] : []),
       node.expectedFiles.length > 0
         ? `- **Expected Files:** ${node.expectedFiles.map((f) => `\`${f}\``).join(", ")}`
@@ -845,6 +986,7 @@ export function buildNodeDispatchPrompt(params: {
     "",
     `- **节点编号：** \`${node.id}\``,
     `- **所属项目：** ${blueprint.title}`,
+    ...(model ? [`- **模型：** \`${model}\``] : []),
     ...(contextHash ? [`- **上下文基线版本：** \`${contextHash}\``] : []),
     node.expectedFiles.length > 0
       ? `- **预期改动文件：** ${node.expectedFiles.map((f) => `\`${f}\``).join(", ")}`
@@ -902,14 +1044,49 @@ function appendTail(current: string, chunk: string): string {
   return combined.slice(combined.length - MAX_OUTPUT_TAIL);
 }
 
+export function buildCliRunnerArgs(
+  runner: Pick<ResolvedRunner, "argsTemplate" | "modelArgsTemplate">,
+  prompt: string,
+  model?: string,
+): string[] {
+  const template = runner.argsTemplate ?? [];
+  const trimmedModel = model?.trim() ?? "";
+  const modelArgs = trimmedModel
+    ? (runner.modelArgsTemplate ?? ["--model", "{{model}}"]).map((token) =>
+        token.replaceAll("{{model}}", trimmedModel),
+      )
+    : [];
+
+  if (template.includes("{{model_args}}")) {
+    const built: string[] = [];
+    for (const token of template) {
+      if (token === "{{model_args}}") {
+        built.push(...modelArgs);
+      } else {
+        built.push(token.replaceAll("{{prompt}}", prompt).replaceAll("{{model}}", trimmedModel));
+      }
+    }
+    return built;
+  }
+
+  if (template.some((token) => token.includes("{{model}}"))) {
+    return template.map((token) =>
+      token.replaceAll("{{prompt}}", prompt).replaceAll("{{model}}", trimmedModel),
+    );
+  }
+
+  return [...modelArgs, ...template.map((token) => token.replaceAll("{{prompt}}", prompt))];
+}
+
 export function spawnCliRunner(params: {
   cwd: string;
   runner: ResolvedRunner;
   prompt: string;
   requestId: string;
+  model?: string;
   onUpdate: (patch: Partial<RequirementRequest>) => void;
 }): void {
-  const { cwd, runner, prompt, onUpdate } = params;
+  const { cwd, runner, prompt, model, onUpdate } = params;
   if (!runner.resolvedPath || !runner.argsTemplate) {
     onUpdate({
       status: "failed",
@@ -919,7 +1096,7 @@ export function spawnCliRunner(params: {
     return;
   }
 
-  const args = runner.argsTemplate.map((token) => token.replaceAll("{{prompt}}", prompt));
+  const args = buildCliRunnerArgs(runner, prompt, model);
 
   let tail = "";
   let settled = false;

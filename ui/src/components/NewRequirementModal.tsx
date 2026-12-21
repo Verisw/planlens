@@ -4,11 +4,13 @@ import { type Locale, MESSAGES } from "../i18n";
 import {
   type FleetServerStatus,
   loadPreferredRunnerId,
+  loadPreferredRunnerModel,
   type ProjectContextSnapshot,
   type RequirementRelationType,
   type RequirementRequest,
   type RunnerInfo,
   savePreferredRunnerId,
+  savePreferredRunnerModel,
 } from "../types";
 import { XIcon } from "./Icons";
 
@@ -141,6 +143,8 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
   const [relationNote, setRelationNote] = useState("");
   const [runners, setRunners] = useState<RunnerInfo[]>([]);
   const [selectedRunnerId, setSelectedRunnerId] = useState<string>("inbox-only");
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [customModelMode, setCustomModelMode] = useState(false);
   const [targetNodes, setTargetNodes] = useState<RequirementNodeRef[]>([]);
   const [contextSnap, setContextSnap] = useState<ProjectContextSnapshot | null>(null);
   const [forceDispatch, setForceDispatch] = useState(false);
@@ -311,6 +315,28 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
+  const selectedRunner = useMemo(
+    () => runners.find((r) => r.id === selectedRunnerId),
+    [runners, selectedRunnerId],
+  );
+
+  useEffect(() => {
+    if (!open || !selectedRunner?.supportsModelSelection) {
+      setSelectedModel("");
+      setCustomModelMode(false);
+      return;
+    }
+    const saved = loadPreferredRunnerModel(selectedRunner.id);
+    const presets = selectedRunner.models ?? [];
+    if (saved && !presets.some((m) => m.id === saved)) {
+      setCustomModelMode(true);
+      setSelectedModel(saved);
+    } else {
+      setCustomModelMode(false);
+      setSelectedModel(saved);
+    }
+  }, [open, selectedRunner]);
+
   if (!open) return null;
 
   const toggleDep = (id: string) => {
@@ -328,6 +354,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
 
     setSubmitting(true);
     setError(null);
+    const effectiveModel = selectedRunner?.supportsModelSelection ? selectedModel.trim() : "";
     try {
       const res = await fetch(`${targetApiBase}/api/requests`, {
         method: "POST",
@@ -340,6 +367,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
           ...(relationNote.trim() ? { relationNote: relationNote.trim() } : {}),
           ...(forceDispatch ? { forceDispatch: true } : {}),
           runnerId: selectedRunnerId,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
           locale,
         }),
       });
@@ -348,6 +376,9 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
           error?: string;
         } | null;
         throw new Error(body?.error ?? `HTTP ${res.status}`);
+      }
+      if (selectedRunner?.supportsModelSelection) {
+        savePreferredRunnerModel(selectedRunnerId, effectiveModel);
       }
       const data = (await res.json()) as {
         request: RequirementRequest;
@@ -659,6 +690,59 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
               </div>
             )}
           </div>
+
+          {selectedRunner?.supportsModelSelection && (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="caption-4 text-[var(--pl-text-secondary)]">
+                  {t.runnerModelLabel} · {selectedRunner.label}
+                </span>
+                <span className="caption-5 text-[var(--pl-text-faint)]">{t.runnerModelHint}</span>
+              </div>
+              <select
+                value={customModelMode ? "__custom__" : selectedModel}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === "__custom__") {
+                    setCustomModelMode(true);
+                    const presets = selectedRunner.models ?? [];
+                    if (presets.some((m) => m.id === selectedModel)) {
+                      setSelectedModel("");
+                    }
+                  } else {
+                    setCustomModelMode(false);
+                    setSelectedModel(val);
+                    savePreferredRunnerModel(selectedRunnerId, val);
+                  }
+                }}
+                aria-label={t.runnerModelLabel}
+                className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+              >
+                <option value="">{t.runnerModelDefaultOption}</option>
+                {(selectedRunner.models ?? []).map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                    {m.label !== m.id ? ` (${m.id})` : ""}
+                    {m.isDefault ? ` · ${t.runnerModelDefaultBadge}` : ""}
+                  </option>
+                ))}
+                <option value="__custom__">{t.runnerModelCustomOption}</option>
+              </select>
+              {customModelMode && (
+                <input
+                  type="text"
+                  value={selectedModel}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSelectedModel(val);
+                    savePreferredRunnerModel(selectedRunnerId, val);
+                  }}
+                  placeholder={t.runnerModelCustomPlaceholder}
+                  className="caption-4 mt-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-1.5 font-mono text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                />
+              )}
+            </div>
+          )}
 
           {contextSnap && (
             <div

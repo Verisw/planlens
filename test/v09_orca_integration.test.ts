@@ -107,6 +107,7 @@ describe("planlens v0.9 orca workspace & terminal integration", () => {
     writeFileSync(
       mockOrca,
       `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
 const args = process.argv.slice(2);
 const cmd = args.slice(0, 2).join(" ");
 if (args[0] === "status") {
@@ -125,7 +126,13 @@ if (args[0] === "status") {
   ] } }));
 } else if (cmd === "worktree create") {
   console.log(JSON.stringify({ ok: true, result: { worktree: { id: "repo-1::new", path: ${JSON.stringify(createdWtDir)}, branch: "refs/heads/feat/new" } } }));
+} else if (cmd === "agent models") {
+  console.log(JSON.stringify({ ok: true, result: [
+    { agent: "claude", models: [{ id: "claude-opus-4-6", label: "Claude Opus 4.6", isDefault: true }] },
+    { agent: "codex", models: [{ id: "gpt-6-luna", label: "GPT-6 Luna", isDefault: true }] }
+  ] }));
 } else if (cmd === "agent launch") {
+  appendFileSync(${JSON.stringify(path.join(regDir, "orca-launch-args.log"))}, args.join(" ") + "\\n");
   console.log(JSON.stringify({ ok: true, result: { launch: { outcome: { kind: "terminal", handle: "term_mock_99" }, receipt: { detail: "Opened Orca codex terminal" } } } }));
 } else if (cmd === "worktree activate") {
   console.log(JSON.stringify({ ok: true, result: { activated: true } }));
@@ -172,14 +179,23 @@ if (args[0] === "status") {
       expect(fleetBody.fleet[0]?.orcaTerminalCount).toBe(1);
       expect(fleetBody.fleet[0]?.orcaAgents).toEqual(["claude"]);
 
-      // 3. /api/runners includes Orca-managed runners and dispatches cleanly
+      // 3. /api/runners includes Orca-managed runners with live probed models and dispatches --model cleanly
       const runnersRes = await fetch(`${server.url}/api/runners`);
       const runnersBody = (await runnersRes.json()) as {
         orcaAvailable: boolean;
-        runners: Array<{ id: string; kind: string; available: boolean }>;
+        runners: Array<{
+          id: string;
+          kind: string;
+          available: boolean;
+          supportsModelSelection?: boolean;
+          models?: Array<{ id: string; label: string }>;
+        }>;
       };
       expect(runnersBody.orcaAvailable).toBe(true);
-      expect(runnersBody.runners.some((r) => r.id === "orca-codex" && r.available)).toBe(true);
+      const orcaCodex = runnersBody.runners.find((r) => r.id === "orca-codex");
+      expect(orcaCodex?.available).toBe(true);
+      expect(orcaCodex?.supportsModelSelection).toBe(true);
+      expect(orcaCodex?.models?.some((m) => m.id === "gpt-6-luna")).toBe(true);
 
       const reqRes = await fetch(`${server.url}/api/requests`, {
         method: "POST",
@@ -188,14 +204,18 @@ if (args[0] === "status") {
           title: "Run in Orca",
           expectedOutcome: "Codex opens inside Orca terminal",
           runnerId: "orca-codex",
+          model: "gpt-6-luna",
         }),
       });
       expect(reqRes.status).toBe(201);
       const reqBody = (await reqRes.json()) as {
-        request: { status: string; outputTail?: string };
+        request: { status: string; model?: string; outputTail?: string };
       };
       expect(reqBody.request.status).toBe("dispatched");
+      expect(reqBody.request.model).toBe("gpt-6-luna");
       expect(reqBody.request.outputTail).toContain("Opened Orca codex terminal");
+      const launchLog = readFileSync(path.join(regDir, "orca-launch-args.log"), "utf8");
+      expect(launchLog).toContain("--model gpt-6-luna");
 
       // 4. /api/orca/activate succeeds
       const actRes = await fetch(`${server.url}/api/orca/activate`, {

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { listFleetEntries, registerFleetServer } from "./fleetRegistry.js";
 import { getHeadSha } from "./gitInspector.js";
-import { resolveExecutable } from "./runners.js";
+import { type RunnerModelOption, resolveExecutable } from "./runners.js";
 import { atomicWriteJson } from "./schema.js";
 
 const execFileAsync = promisify(execFile);
@@ -52,7 +52,13 @@ interface OrcaCache {
 }
 
 const CACHE_TTL_MS = 3_000;
+const MODELS_CACHE_TTL_MS = 30_000;
 let cachedSnapshot: OrcaCache | null = null;
+let cachedModels: {
+  bin: string;
+  atMs: number;
+  models: Record<string, RunnerModelOption[]>;
+} | null = null;
 
 export function normalizeFsPath(rawPath: string): string {
   try {
@@ -85,6 +91,7 @@ export async function runOrcaJson(
 ): Promise<{
   ok: boolean;
   result?: Record<string, unknown>;
+  rawResult?: unknown;
   error?: string;
   raw: string;
 }> {
@@ -112,11 +119,14 @@ export async function runOrcaJson(
             : "Orca command returned ok: false";
       return { ok: false, error: errMsg, raw };
     }
+    const rawResult = "result" in parsed ? parsed.result : parsed;
     const result =
-      typeof parsed.result === "object" && parsed.result !== null
+      typeof parsed.result === "object" && parsed.result !== null && !Array.isArray(parsed.result)
         ? (parsed.result as Record<string, unknown>)
-        : parsed;
-    return { ok: true, result, raw };
+        : Array.isArray(parsed.result)
+          ? undefined
+          : parsed;
+    return { ok: true, result, rawResult, raw };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, error: msg, raw: msg };
@@ -249,11 +259,67 @@ export async function getOrcaSnapshot(opts?: { bypassCache?: boolean }): Promise
   return snapshot;
 }
 
+export async function getOrcaAgentModels(opts?: {
+  bypassCache?: boolean;
+}): Promise<Record<string, RunnerModelOption[]>> {
+  const bin = resolveOrcaBinary();
+  if (!bin) return {};
+
+  const now = Date.now();
+  if (
+    !opts?.bypassCache &&
+    cachedModels &&
+    cachedModels.bin === bin &&
+    now - cachedModels.atMs < MODELS_CACHE_TTL_MS
+  ) {
+    return cachedModels.models;
+  }
+
+  const res = await runOrcaJson(["agent", "models", "--json"], 4_000);
+  if (!res.ok) {
+    cachedModels = { bin, atMs: now, models: {} };
+    return {};
+  }
+
+  const entries = Array.isArray(res.rawResult) ? res.rawResult : [];
+  const byAgent: Record<string, RunnerModelOption[]> = {};
+  for (const entry of entries) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const rec = entry as Record<string, unknown>;
+    const agent = typeof rec.agent === "string" ? rec.agent.trim() : "";
+    if (!agent || !Array.isArray(rec.models)) continue;
+    const parsedModels: RunnerModelOption[] = [];
+    const seen = new Set<string>();
+    for (const m of rec.models) {
+      if (typeof m !== "object" || m === null) continue;
+      const mr = m as Record<string, unknown>;
+      const id = typeof mr.id === "string" ? mr.id.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const label =
+        typeof mr.label === "string" && mr.label.trim().length > 0 ? mr.label.trim() : id;
+      parsedModels.push({
+        id,
+        label,
+        ...(typeof mr.description === "string" && mr.description.trim().length > 0
+          ? { description: mr.description.trim() }
+          : {}),
+        ...(mr.isDefault === true ? { isDefault: true } : {}),
+      });
+    }
+    byAgent[agent] = parsedModels;
+  }
+
+  cachedModels = { bin, atMs: now, models: byAgent };
+  return byAgent;
+}
+
 export async function createOrcaWorktree(params: {
   repoId: string;
   name: string;
   baseBranch?: string;
   agent?: string;
+  model?: string;
   prompt?: string;
 }): Promise<{
   ok: boolean;
@@ -277,6 +343,9 @@ export async function createOrcaWorktree(params: {
   }
   if (params.agent?.trim()) {
     args.push("--agent", params.agent.trim());
+    if (params.model?.trim()) {
+      args.push("--model", params.model.trim());
+    }
   }
   if (params.prompt?.trim()) {
     args.push("--prompt", params.prompt.trim());
@@ -306,6 +375,7 @@ export async function launchOrcaAgent(params: {
   cwd: string;
   agent: string;
   prompt: string;
+  model?: string;
   focus?: boolean;
 }): Promise<{
   ok: boolean;
@@ -324,6 +394,9 @@ export async function launchOrcaAgent(params: {
     params.prompt,
     "--json",
   ];
+  if (params.model?.trim()) {
+    args.push("--model", params.model.trim());
+  }
   if (params.focus) {
     args.push("--focus");
   }

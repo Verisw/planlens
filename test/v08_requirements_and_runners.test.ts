@@ -11,6 +11,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildCliRunnerArgs, validateModelId } from "../src/engine/runners.js";
 import { startServer } from "../src/server/httpServer.js";
 
 const tempDirs: string[] = [];
@@ -418,6 +419,163 @@ describe("planlens v0.8 requirement inbox & pluggable multi-AI runners", () => {
     } finally {
       await serverB.close();
       await serverA.close();
+    }
+  });
+
+  it("supports per-runner model validation, arg building, prompt stamping, and CLI --model forwarding", async () => {
+    // Unit checks for buildCliRunnerArgs
+    expect(
+      buildCliRunnerArgs(
+        { argsTemplate: ["-p", "{{prompt}}"], modelArgsTemplate: ["--model", "{{model}}"] },
+        "do X",
+        "claude-opus-4-6",
+      ),
+    ).toEqual(["--model", "claude-opus-4-6", "-p", "do X"]);
+    expect(
+      buildCliRunnerArgs(
+        {
+          argsTemplate: ["exec", "{{model_args}}", "{{prompt}}"],
+          modelArgsTemplate: ["--model", "{{model}}"],
+        },
+        "do Y",
+        "o3",
+      ),
+    ).toEqual(["exec", "--model", "o3", "do Y"]);
+    expect(
+      buildCliRunnerArgs(
+        {
+          argsTemplate: ["exec", "{{model_args}}", "{{prompt}}"],
+          modelArgsTemplate: ["--model", "{{model}}"],
+        },
+        "do Z",
+      ),
+    ).toEqual(["exec", "do Z"]);
+
+    // Unit checks for validateModelId
+    expect(validateModelId("claude-sonnet-4-6")).toBe("claude-sonnet-4-6");
+    expect(validateModelId("glm-5.4[1m]")).toBe("glm-5.4[1m]");
+    expect(validateModelId("github-copilot/claude-opus-5.5")).toBe(
+      "github-copilot/claude-opus-5.5",
+    );
+    expect(validateModelId("   ")).toBeUndefined();
+    expect(() => validateModelId("--inject")).toThrow();
+    expect(() => validateModelId("bad\nmodel")).toThrow();
+    expect(() => validateModelId("x".repeat(161))).toThrow();
+
+    // End-to-end HTTP check with mock CLI capturing argv
+    const regDir = makeTempDir("planlens-model-reg-");
+    process.env.PLANLENS_REGISTRY_PATH = path.join(regDir, "registry.json");
+    const argvLog = path.join(regDir, "argv.json");
+    const mockBin = path.join(regDir, "mock-model-runner.mjs");
+    writeFileSync(
+      mockBin,
+      `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)));\nconsole.log("MODEL_OK");\n`,
+    );
+    chmodSync(mockBin, 0o755);
+
+    const runnersPath = path.join(regDir, "runners.json");
+    writeFileSync(
+      runnersPath,
+      JSON.stringify([
+        {
+          id: "mock-model-ai",
+          label: "Mock Model AI",
+          bin: mockBin,
+          argsTemplate: ["exec", "{{model_args}}", "{{prompt}}"],
+          modelArgsTemplate: ["--model", "{{model}}"],
+          models: [{ id: "alpha-v2", label: "Alpha v2", isDefault: true }],
+        },
+      ]),
+    );
+    process.env.PLANLENS_RUNNERS_PATH = runnersPath;
+
+    const dir = makeTempDir("planlens-model-repo-");
+    initRepo(dir, "Model Repo", "m1");
+    const server = await startServer({ cwd: dir, port: 0 });
+    try {
+      const runnersRes = await fetch(`${server.url}/api/runners`);
+      expect(runnersRes.status).toBe(200);
+      const runnersBody = (await runnersRes.json()) as {
+        runners: Array<{
+          id: string;
+          supportsModelSelection?: boolean;
+          models?: Array<{ id: string }>;
+        }>;
+      };
+      const mockRunner = runnersBody.runners.find((r) => r.id === "mock-model-ai");
+      expect(mockRunner?.supportsModelSelection).toBe(true);
+      expect(mockRunner?.models?.[0]?.id).toBe("alpha-v2");
+      expect(runnersBody.runners.find((r) => r.id === "inbox-only")?.supportsModelSelection).toBe(
+        false,
+      );
+
+      // Invalid model ID rejected with 400
+      const badModelRes = await fetch(`${server.url}/api/requests`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Bad Model",
+          expectedOutcome: "Should reject",
+          runnerId: "mock-model-ai",
+          model: "--inject",
+        }),
+      });
+      expect(badModelRes.status).toBe(400);
+
+      // Valid model ID passed in argv, persisted on request, and included in prompt
+      const reqRes = await fetch(`${server.url}/api/requests`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "With Model",
+          expectedOutcome: "Use alpha-v2",
+          runnerId: "mock-model-ai",
+          model: "alpha-v2",
+          locale: "en",
+        }),
+      });
+      expect(reqRes.status).toBe(201);
+      const reqBody = (await reqRes.json()) as {
+        request: { id: string; model?: string; promptFile: string };
+      };
+      expect(reqBody.request.model).toBe("alpha-v2");
+      expect(readFileSync(path.join(dir, reqBody.request.promptFile), "utf8")).toContain(
+        "`alpha-v2`",
+      );
+
+      let captured: string[] | null = null;
+      for (let i = 0; i < 40; i += 1) {
+        if (existsSync(argvLog)) {
+          captured = JSON.parse(readFileSync(argvLog, "utf8")) as string[];
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(captured).not.toBeNull();
+      expect(captured?.[0]).toBe("exec");
+      expect(captured?.[1]).toBe("--model");
+      expect(captured?.[2]).toBe("alpha-v2");
+
+      // Node dispatch also persists and exposes activeExecution.model in /api/state
+      const dispRes = await fetch(`${server.url}/api/nodes/dispatch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          nodeId: "m1",
+          runnerId: "mock-model-ai",
+          model: "custom-model-9",
+          locale: "en",
+        }),
+      });
+      expect(dispRes.status).toBe(201);
+      const stateBody = (await (await fetch(`${server.url}/api/state`)).json()) as {
+        nodes: Array<{ id: string; activeExecution?: { model?: string } }>;
+      };
+      expect(stateBody.nodes.find((n) => n.id === "m1")?.activeExecution?.model).toBe(
+        "custom-model-9",
+      );
+    } finally {
+      await server.close();
     }
   });
 });

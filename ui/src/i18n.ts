@@ -530,6 +530,12 @@ export interface Messages {
   dispatchSubmittingBtn: string;
   dispatchExtraPlaceholder: string;
   dispatchToastOk: string;
+  runnerModelLabel: string;
+  runnerModelDefaultOption: string;
+  runnerModelCustomOption: string;
+  runnerModelCustomPlaceholder: string;
+  runnerModelHint: string;
+  runnerModelDefaultBadge: string;
   dispatchFeedbackBtn: string;
   dispatchOutputToggle: string;
   timelineKindDispatch: string;
@@ -1189,6 +1195,12 @@ export const MESSAGES: Record<Locale, Messages> = {
     dispatchSubmittingBtn: "Dispatching...",
     dispatchExtraPlaceholder: "Optional extra instruction for the AI...",
     dispatchToastOk: "Dispatched to",
+    runnerModelLabel: "Model",
+    runnerModelDefaultOption: "Default (runner config)",
+    runnerModelCustomOption: "Custom model ID...",
+    runnerModelCustomPlaceholder: "Enter custom model ID, e.g. claude-sonnet-4-6 / o3",
+    runnerModelHint: "Saved per runner",
+    runnerModelDefaultBadge: "default",
     dispatchFeedbackBtn: "Dispatch Feedback to AI",
     dispatchOutputToggle: "Output log",
     timelineKindDispatch: "Dispatched",
@@ -1839,6 +1851,12 @@ export const MESSAGES: Record<Locale, Messages> = {
     dispatchSubmittingBtn: "派单中...",
     dispatchExtraPlaceholder: "补充指令（可选）...",
     dispatchToastOk: "已派发给：",
+    runnerModelLabel: "执行模型",
+    runnerModelDefaultOption: "默认模型（沿用终端配置）",
+    runnerModelCustomOption: "自定义模型 ID...",
+    runnerModelCustomPlaceholder: "输入自定义模型 ID，如 claude-sonnet-4-6 / o3",
+    runnerModelHint: "按每个终端独立记忆",
+    runnerModelDefaultBadge: "默认",
     dispatchFeedbackBtn: "一键派发给 AI",
     dispatchOutputToggle: "执行日志",
     timelineKindDispatch: "已派单",

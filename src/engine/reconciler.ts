@@ -78,6 +78,7 @@ export interface NodeExecutionInfo {
   requestId: string;
   runnerId: string;
   runnerLabel: string;
+  model?: string;
   status: "queued" | "dispatched" | "running" | "done" | "failed";
   updatedAt: string;
   outputTail?: string;
@@ -279,6 +280,7 @@ export function reconcileState(params: {
     targetNodeId?: string;
     runnerId: string;
     runnerLabel: string;
+    model?: string;
     status: "queued" | "dispatched" | "running" | "done" | "failed";
     createdAt: string;
     updatedAt: string;
@@ -310,6 +312,7 @@ export function reconcileState(params: {
           requestId: req.id,
           runnerId: req.runnerId,
           runnerLabel: req.runnerLabel,
+          ...(req.model ? { model: req.model } : {}),
           status: req.status,
           updatedAt: req.updatedAt || req.createdAt,
           ...(req.outputTail ? { outputTail: req.outputTail } : {}),

@@ -38,6 +38,7 @@ import {
   bootstrapLocalGitFolder,
   closeOrcaTerminal,
   createOrcaWorktree,
+  getOrcaAgentModels,
   getOrcaSnapshot,
   launchOrcaAgent,
   normalizeFsPath,
@@ -56,6 +57,7 @@ import {
   resolveRunnerById,
   saveRequests,
   spawnCliRunner,
+  validateModelId,
 } from "../engine/runners.js";
 import {
   atomicWriteJson,
@@ -371,6 +373,14 @@ function buildAssumptionLookup(
   return lookup;
 }
 
+function parseOptionalModel(raw: unknown): string | undefined {
+  try {
+    return validateModelId(raw);
+  } catch (err: unknown) {
+    throw new HttpError(400, err instanceof Error ? err.message : String(err));
+  }
+}
+
 function parseReviewPayload(
   body: unknown,
   blueprint: Blueprint,
@@ -382,6 +392,7 @@ function parseReviewPayload(
   submitToTerminal?: boolean;
   locale?: FeedbackLocale;
   dispatchRunnerId?: string;
+  dispatchModel?: string;
 } {
   if (!isRecord(body)) {
     throw new HttpError(400, "Invalid review payload: expected JSON object");
@@ -401,6 +412,7 @@ function parseReviewPayload(
   if (body.dispatchRunnerId !== undefined && typeof body.dispatchRunnerId !== "string") {
     throw new HttpError(400, "Invalid review payload: dispatchRunnerId must be a string");
   }
+  const dispatchModel = parseOptionalModel(body.dispatchModel);
 
   const lookup = buildAssumptionLookup(blueprint);
   const decisions: ReviewDecision[] = body.decisions.map((item, idx) => {
@@ -510,6 +522,7 @@ function parseReviewPayload(
     submitToTerminal?: boolean;
     locale?: FeedbackLocale;
     dispatchRunnerId?: string;
+    dispatchModel?: string;
   } = {
     decisions,
   };
@@ -530,6 +543,9 @@ function parseReviewPayload(
   }
   if (typeof body.dispatchRunnerId === "string" && body.dispatchRunnerId.trim().length > 0) {
     result.dispatchRunnerId = body.dispatchRunnerId.trim();
+  }
+  if (dispatchModel) {
+    result.dispatchModel = dispatchModel;
   }
   return result;
 }
@@ -1187,8 +1203,15 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       const langParam = requestUrl.searchParams.get("lang");
       const reqLocale: "zh" | "en" = langParam === "en" ? "en" : "zh";
       const orcaSnap = demo ? { available: false } : await getOrcaSnapshot();
+      const orcaModels = !demo && orcaSnap.available ? await getOrcaAgentModels() : undefined;
       sendJson(res, 200, {
-        runners: listAvailableRunners(cwd, terminalClients.size, orcaSnap.available, reqLocale),
+        runners: listAvailableRunners(
+          cwd,
+          terminalClients.size,
+          orcaSnap.available,
+          reqLocale,
+          orcaModels,
+        ),
         terminalWaiterCount: terminalClients.size,
         orcaAvailable: orcaSnap.available,
       });
@@ -1307,6 +1330,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       const expectedOutcome =
         typeof rawBody.expectedOutcome === "string" ? rawBody.expectedOutcome.trim() : "";
       const runnerId = typeof rawBody.runnerId === "string" ? rawBody.runnerId.trim() : "";
+      const model = parseOptionalModel(rawBody.model);
       if (!title) {
         throw new HttpError(400, "title must be a non-empty string");
       }
@@ -1360,12 +1384,14 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
 
       const reqLocale: "zh" | "en" = rawBody.locale === "en" ? "en" : "zh";
       const orcaSnap = await getOrcaSnapshot();
+      const orcaModels = orcaSnap.available ? await getOrcaAgentModels() : undefined;
       const runner = resolveRunnerById(
         cwd,
         runnerId,
         terminalClients.size,
         orcaSnap.available,
         reqLocale,
+        orcaModels,
       );
       if (!runner) {
         throw new HttpError(400, `Unknown runnerId: "${runnerId}"`);
@@ -1423,6 +1449,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
         ...(relationNote ? { relationNote } : {}),
         runnerId: runner.id,
         runnerLabel: runner.label,
+        ...(model ? { model } : {}),
         status: initialStatus,
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -1495,6 +1522,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
           cwd,
           agent: runner.orcaAgent,
           prompt,
+          ...(model ? { model } : {}),
         });
         requestEntry.status = launchRes.ok ? "dispatched" : "failed";
         requestEntry.outputTail = launchRes.outputTail;
@@ -1512,6 +1540,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
           runner,
           prompt,
           requestId: id,
+          ...(model ? { model } : {}),
           onUpdate: (patch) => {
             const current = loadRequests(cwd);
             const updated = current.map((item) =>
@@ -1531,7 +1560,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
 
       pushActivity({
         kind: "agent_note",
-        message: `New requirement "${title}" -> ${runner.label}`,
+        message: `New requirement "${title}" -> ${runner.label}${model ? ` (${model})` : ""}`,
       });
       broadcastUpdate({ reason: "request_created", path: promptFile });
 
@@ -1555,14 +1584,17 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
         throw new HttpError(400, "runnerId must be a non-empty string");
       }
       const runnerId = rawBody.runnerId.trim();
+      const model = parseOptionalModel(rawBody.model);
       const reqLocale: "zh" | "en" = rawBody.locale === "en" ? "en" : "zh";
       const orcaSnap = await getOrcaSnapshot();
+      const orcaModels = orcaSnap.available ? await getOrcaAgentModels() : undefined;
       const runner = resolveRunnerById(
         cwd,
         runnerId,
         terminalClients.size,
         orcaSnap.available,
         reqLocale,
+        orcaModels,
       );
       if (!runner) {
         throw new HttpError(400, `Unknown runnerId: "${runnerId}"`);
@@ -1595,6 +1627,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
         dependsOnNodeIds: [],
         runnerId: runner.id,
         runnerLabel: runner.label,
+        ...(model ? { model } : {}),
         status: initialStatus,
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -1646,6 +1679,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
           cwd,
           agent: runner.orcaAgent,
           prompt,
+          ...(model ? { model } : {}),
         });
         requestEntry.status = launchRes.ok ? "dispatched" : "failed";
         requestEntry.outputTail = launchRes.outputTail;
@@ -1663,6 +1697,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
           runner,
           prompt,
           requestId: id,
+          ...(model ? { model } : {}),
           onUpdate: (patch) => {
             const current = loadRequests(cwd);
             const updated = current.map((item) =>
@@ -1682,7 +1717,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
 
       pushActivity({
         kind: "agent_note",
-        message: `Synthesize plain-language blueprint -> ${runner.label}`,
+        message: `Synthesize plain-language blueprint -> ${runner.label}${model ? ` (${model})` : ""}`,
       });
       broadcastUpdate({ reason: "request_created", path: promptFile });
 
@@ -1812,6 +1847,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
         return;
       }
       const orcaSnap = await getOrcaSnapshot();
+      const agentModels = orcaSnap.available ? await getOrcaAgentModels() : undefined;
       const runningEntries = listFleetEntries();
       const runningByPath = new Map<string, { workspaceId: string; port: number }>();
       for (const entry of runningEntries) {
@@ -1843,6 +1879,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
         ...(orcaSnap.appVersion ? { appVersion: orcaSnap.appVersion } : {}),
         repos: orcaSnap.repos,
         worktrees,
+        ...(agentModels ? { agentModels } : {}),
         defaultParentDir: path.dirname(cwd),
       });
       return;
@@ -2006,6 +2043,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
           typeof rawBody.agent === "string" && rawBody.agent.trim().length > 0
             ? rawBody.agent.trim()
             : undefined;
+        const model = parseOptionalModel(rawBody.model);
         const initialPrompt =
           typeof rawBody.initialPrompt === "string" && rawBody.initialPrompt.trim().length > 0
             ? rawBody.initialPrompt.trim()
@@ -2016,6 +2054,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
           name,
           baseBranch,
           agent,
+          ...(model ? { model } : {}),
           prompt: initialPrompt,
         });
         if (!created.ok || !created.path) {
@@ -2532,11 +2571,14 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
         responsePayload.delivery.deliveredToWaiters === 0
       ) {
         const orcaSnap = await getOrcaSnapshot();
+        const orcaModels = orcaSnap.available ? await getOrcaAgentModels() : undefined;
         const runner = resolveRunnerById(
           cwd,
           parsed.dispatchRunnerId,
           terminalClients.size,
           orcaSnap.available,
+          parsed.locale ?? "zh",
+          orcaModels,
         );
         if (runner?.available && runner.kind !== "terminal") {
           const affectedNodes = snapshot.nodes.filter(
@@ -2559,6 +2601,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
             dependsOnNodeIds: [],
             runnerId: runner.id,
             runnerLabel: runner.label,
+            ...(parsed.dispatchModel ? { model: parsed.dispatchModel } : {}),
             status:
               runner.kind === "orca" ? "dispatched" : runner.kind === "cli" ? "running" : "queued",
             createdAt: nowIso,
@@ -2574,6 +2617,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
               cwd,
               agent: runner.orcaAgent,
               prompt: promptText,
+              ...(parsed.dispatchModel ? { model: parsed.dispatchModel } : {}),
             });
             requestEntry.status = launchRes.ok ? "dispatched" : "failed";
             requestEntry.outputTail = launchRes.outputTail;
@@ -2603,6 +2647,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
               runner,
               prompt: promptText,
               requestId: id,
+              ...(parsed.dispatchModel ? { model: parsed.dispatchModel } : {}),
               onUpdate: (patch) => {
                 const current = loadRequests(cwd);
                 const updated = current.map((item) =>
@@ -2644,6 +2689,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       }
       const nodeId = typeof rawBody.nodeId === "string" ? rawBody.nodeId.trim() : "";
       const runnerId = typeof rawBody.runnerId === "string" ? rawBody.runnerId.trim() : "";
+      const model = parseOptionalModel(rawBody.model);
       const extraInstruction =
         typeof rawBody.extraInstruction === "string" ? rawBody.extraInstruction.trim() : undefined;
       if (!nodeId) {
@@ -2661,12 +2707,14 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
 
       const reqLocale: "zh" | "en" = rawBody.locale === "en" ? "en" : "zh";
       const orcaSnap = await getOrcaSnapshot();
+      const orcaModels = orcaSnap.available ? await getOrcaAgentModels() : undefined;
       const runner = resolveRunnerById(
         cwd,
         runnerId,
         terminalClients.size,
         orcaSnap.available,
         reqLocale,
+        orcaModels,
       );
       if (!runner) {
         throw new HttpError(400, `Unknown runnerId: "${runnerId}"`);
@@ -2696,6 +2744,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
         dependsOnNodeIds: [],
         runnerId: runner.id,
         runnerLabel: runner.label,
+        ...(model ? { model } : {}),
         status: initialStatus,
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -2723,6 +2772,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       const prompt = buildNodeDispatchPrompt({
         blueprint: snapshot.blueprint,
         locale: reqLocale,
+        ...(model ? { model } : {}),
         node: {
           id: targetNode.id,
           title: targetNode.title,
@@ -2773,6 +2823,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
           cwd,
           agent: runner.orcaAgent,
           prompt,
+          ...(model ? { model } : {}),
         });
         requestEntry.status = launchRes.ok ? "dispatched" : "failed";
         requestEntry.outputTail = launchRes.outputTail;
@@ -2796,6 +2847,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
           runner,
           prompt,
           requestId: id,
+          ...(model ? { model } : {}),
           onUpdate: (patch) => {
             const current = loadRequests(cwd);
             const updated = current.map((item) =>
@@ -2810,7 +2862,7 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       pushActivity({
         kind: "agent_note",
         nodeId: targetNode.id,
-        message: `Node "${targetNode.title}" dispatched -> ${runner.label}`,
+        message: `Node "${targetNode.title}" dispatched -> ${runner.label}${model ? ` (${model})` : ""}`,
       });
       broadcastUpdate({ reason: "request_created", path: targetNode.id });
       sendJson(res, 201, { request: requestEntry, deliveredToWaiters });

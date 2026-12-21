@@ -148,6 +148,7 @@ export interface OrcaStatusResponse {
   appVersion?: string;
   repos: OrcaRepo[];
   worktrees: OrcaWorktreeItem[];
+  agentModels?: Record<string, RunnerModelOption[]>;
   defaultParentDir?: string;
 }
 
@@ -208,6 +209,7 @@ export interface NodeExecutionInfo {
   requestId: string;
   runnerId: string;
   runnerLabel: string;
+  model?: string;
   status: "queued" | "dispatched" | "running" | "done" | "failed";
   updatedAt: string;
   outputTail?: string;
@@ -267,6 +269,7 @@ export interface DeliveryStatus {
 }
 
 const PREFERRED_RUNNER_KEY = "planlens.preferredRunnerId";
+const PREFERRED_MODEL_BY_RUNNER_KEY = "planlens.preferredModelByRunner";
 
 export function loadPreferredRunnerId(): string | null {
   try {
@@ -282,6 +285,45 @@ export function savePreferredRunnerId(runnerId: string): void {
     if (runnerId.trim().length > 0) {
       window.localStorage.setItem(PREFERRED_RUNNER_KEY, runnerId.trim());
     }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadPreferredRunnerModel(runnerId: string): string {
+  const key = runnerId.trim();
+  if (!key) return "";
+  try {
+    const raw = window.localStorage.getItem(PREFERRED_MODEL_BY_RUNNER_KEY);
+    if (!raw) return "";
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return "";
+    const val = (parsed as Record<string, unknown>)[key];
+    return typeof val === "string" ? val.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+export function savePreferredRunnerModel(runnerId: string, model: string): void {
+  const key = runnerId.trim();
+  if (!key) return;
+  try {
+    const raw = window.localStorage.getItem(PREFERRED_MODEL_BY_RUNNER_KEY);
+    let map: Record<string, string> = {};
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        map = { ...(parsed as Record<string, string>) };
+      }
+    }
+    const trimmed = model.trim();
+    if (trimmed.length > 0) {
+      map[key] = trimmed;
+    } else {
+      delete map[key];
+    }
+    window.localStorage.setItem(PREFERRED_MODEL_BY_RUNNER_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage errors
   }
@@ -486,6 +528,7 @@ export interface RequirementRequest {
   relationNote?: string;
   runnerId: string;
   runnerLabel: string;
+  model?: string;
   status: RequirementStatus;
   createdAt: string;
   updatedAt: string;
@@ -631,6 +674,13 @@ export interface ProjectContextSnapshot {
   compiledPacket: CompiledContextPacket;
 }
 
+export interface RunnerModelOption {
+  id: string;
+  label: string;
+  description?: string;
+  isDefault?: boolean;
+}
+
 export interface RunnerInfo {
   id: string;
   label: string;
@@ -639,6 +689,8 @@ export interface RunnerInfo {
   bin?: string;
   resolvedPath?: string;
   description: string;
+  supportsModelSelection?: boolean;
+  models?: RunnerModelOption[];
 }
 
 export interface WorkbenchSnapshot {

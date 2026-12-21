@@ -11,7 +11,7 @@ Turn sprawling AI plans and black-box diffs into an interactive dependency graph
 [![Node >= 18](https://img.shields.io/badge/node-%3E%3D18-18181b?style=flat-square)](https://nodejs.org/)
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-16a34a?style=flat-square)](package.json)
 [![Local-Only](https://img.shields.io/badge/bind-127.0.0.1%20only-2563eb?style=flat-square)](#security-guarantees)
-[![License: MIT](https://img.shields.io/badge/license-MIT-52525b?style=flat-square)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-52525b?style=flat-square)](LICENSE)
 
 <br />
 
@@ -99,15 +99,16 @@ Opens an interactive bilingual demo workbench at `http://127.0.0.1:4310/` with *
 
 **PlanLens does NOT require Orca or any proprietary desktop app.** Every core feature runs standalone in any local Git repository or folder:
 
-| Agent / Environment               | How It Connects                                        | Capabilities                                                                                                                                       |
-| --------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Claude Code**                   | `planlens hook install --target claude`                | Passive `PostToolUse` evidence capture + blocking `PreToolUse(ExitPlanMode)` approval gate + `claude -p` runner                                    |
-| **Gemini CLI / Antigravity**      | `planlens hook install --target gemini`                | Passive `AfterTool` capture + blocking `BeforeTool(exit_plan_mode)` gate + `agy -p` / `gemini -p` runners                                          |
-| **Cursor**                        | `planlens hook install --target cursor`                | Passive `afterFileEdit` & `afterShellExecution` capture + `planlens wait` loop                                                                     |
-| **Codex CLI**                     | `planlens wait` / `codex exec` runner                  | Structured feedback stream + background runner auto-detection                                                                                      |
-| **Custom CLI Runner**             | `.planlens/runners.json` or `~/.planlens/runners.json` | Register any executable with `argsTemplate: ["--prompt", "{{prompt}}"]`                                                                            |
-| **Manual / Inbox Only**           | Built-in `Inbox Only` runner                           | Writes full prompt + Context Pack markdown to `.planlens/request-*.md` for copy-paste                                                              |
-| **Orca _(optional enhancement)_** | Auto-detected if `orca` CLI is installed               | Unlocks 1-click worktree attach/create, visible agent terminal tabs, focus-window button & auto-closing terminals on node acceptance / re-dispatch |
+| Agent / Environment               | How It Connects                                        | Capabilities                                                                                                                                                |
+| --------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude Code**                   | `planlens hook install --target claude`                | Passive `PostToolUse` evidence capture + blocking `PreToolUse(ExitPlanMode)` approval gate + `claude -p` runner                                             |
+| **Gemini CLI / Antigravity**      | `planlens hook install --target gemini`                | Passive `AfterTool` capture + blocking `BeforeTool(exit_plan_mode)` gate + `agy -p` / `gemini -p` runners                                                   |
+| **Cursor**                        | `planlens hook install --target cursor`                | Passive `afterFileEdit` & `afterShellExecution` capture + `planlens wait` loop                                                                              |
+| **Codex CLI**                     | `planlens wait` / `codex exec` runner                  | Structured feedback stream + background runner auto-detection                                                                                               |
+| **Custom CLI Runner**             | `.planlens/runners.json` or `~/.planlens/runners.json` | Register any executable with `argsTemplate: ["--prompt", "{{prompt}}"]` and optional `modelArgsTemplate` / `models`                                         |
+| **Per-Runner Model Selection**    | New Requirement, Node Dispatch, Synthesis & Launch     | Choose a model per runner (live Orca discovery, built-in presets, or custom IDs) with `--model` forwarding and independent per-runner `localStorage` memory |
+| **Manual / Inbox Only**           | Built-in `Inbox Only` runner                           | Writes full prompt + Context Pack markdown to `.planlens/request-*.md` for copy-paste                                                                       |
+| **Orca _(optional enhancement)_** | Auto-detected if `orca` CLI is installed               | Unlocks 1-click worktree attach/create, visible agent terminal tabs, focus-window button & auto-closing terminals on node acceptance / re-dispatch          |
 
 ### Initialize a Real Project
 
@@ -223,4 +224,4 @@ docs/assets/                 # Publication screenshots
 
 ## License
 
-[MIT](LICENSE) © 2026 Verisw / planlens contributors
+[GNU General Public License v3.0 (GPL-3.0)](LICENSE) © 2026 Verisw / planlens contributors

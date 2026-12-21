@@ -11,7 +11,7 @@
 [![Node >= 18](https://img.shields.io/badge/node-%3E%3D18-18181b?style=flat-square)](https://nodejs.org/)
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-16a34a?style=flat-square)](package.json)
 [![Local-Only](https://img.shields.io/badge/bind-127.0.0.1%20only-2563eb?style=flat-square)](#安全边界)
-[![License: MIT](https://img.shields.io/badge/license-MIT-52525b?style=flat-square)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-52525b?style=flat-square)](LICENSE)
 
 <br />
 
@@ -102,7 +102,8 @@ node dist/cli.js --demo
 | **Gemini CLI / Antigravity** | `planlens hook install --target gemini`                | `AfterTool` 被动记录证据 + `BeforeTool(exit_plan_mode)` 阻塞审批门禁 + `agy` / `gemini` 执行器            |
 | **Cursor**                   | `planlens hook install --target cursor`                | `afterFileEdit` / `afterShellExecution` 被动记录 + `planlens wait` 回传                                   |
 | **Codex CLI**                | `planlens wait` / `codex exec` 执行器                  | 结构化反馈回传 + 自动探测本机 CLI                                                                         |
-| **自定义 CLI 执行器**        | `.planlens/runners.json` 或 `~/.planlens/runners.json` | 任意可执行文件，支持 `argsTemplate: ["--prompt", "{{prompt}}"]`                                           |
+| **自定义 CLI 执行器**        | `.planlens/runners.json` 或 `~/.planlens/runners.json` | 任意可执行文件，支持 `argsTemplate: ["--prompt", "{{prompt}}"]` 及可选 `modelArgsTemplate` / `models`     |
+| **按终端自选模型**           | 新需求 / 节点派发 / AI 整理蓝图 / 新建工作区           | 每个执行器独立选择模型（支持 Orca 实时模型探测、内置预设与自定义模型 ID），自动透传 `--model` 并独立记忆  |
 | **仅存需求箱**               | 内置 `Inbox Only`                                      | 生成带上下文包的 `.planlens/request-*.md`，随时粘贴给任意 AI                                              |
 | **Orca _（可选增强）_**      | 自动探测本机 `orca` CLI                                | 额外解锁：一键接入/创建 Worktree、在 Orca 内开可见交互终端 tab、聚焦窗口、**验收/重派后自动回收终端 tab** |
 
@@ -192,4 +193,4 @@ npm run smoke    # 服务端编译 + 前端构建 + UI 类型检查 + CLI 校验
 
 ## 开源协议
 
-[MIT](LICENSE) © 2026 Verisw / planlens contributors
+[GNU General Public License v3.0 (GPL-3.0)](LICENSE) © 2026 Verisw / planlens contributors

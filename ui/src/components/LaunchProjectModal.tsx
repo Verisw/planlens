@@ -33,6 +33,8 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
   const [wtName, setWtName] = useState("");
   const [wtGoal, setWtGoal] = useState("");
   const [wtAgent, setWtAgent] = useState("");
+  const [wtModel, setWtModel] = useState("");
+  const [wtCustomModel, setWtCustomModel] = useState(false);
   const [wtPrompt, setWtPrompt] = useState("");
 
   // Local folder form
@@ -50,6 +52,8 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
     setWtName("");
     setWtGoal("");
     setWtAgent("");
+    setWtModel("");
+    setWtCustomModel(false);
     setWtPrompt("");
     setFolderName("");
     setLocalTitle("");
@@ -154,6 +158,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
           name: wtName.trim(),
           ...(wtGoal.trim() ? { goal: wtGoal.trim() } : {}),
           ...(wtAgent ? { agent: wtAgent } : {}),
+          ...(wtAgent && wtModel.trim() ? { model: wtModel.trim() } : {}),
           ...(wtPrompt.trim() ? { initialPrompt: wtPrompt.trim() } : {}),
         }),
       });
@@ -437,7 +442,11 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                   </label>
                   <select
                     value={wtAgent}
-                    onChange={(e) => setWtAgent(e.target.value)}
+                    onChange={(e) => {
+                      setWtAgent(e.target.value);
+                      setWtModel("");
+                      setWtCustomModel(false);
+                    }}
                     className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
                   >
                     <option value="">{t.launchInitialAgentNone}</option>
@@ -447,18 +456,63 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                   </select>
                 </div>
                 {wtAgent && (
-                  <div>
-                    <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                      {t.launchInitialPromptLabel}
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={wtPrompt}
-                      onChange={(e) => setWtPrompt(e.target.value)}
-                      placeholder={t.launchInitialPromptPlaceholder}
-                      className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
-                    />
-                  </div>
+                  <>
+                    <div>
+                      <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
+                        {t.runnerModelLabel}
+                      </label>
+                      <select
+                        value={wtCustomModel ? "__custom__" : wtModel}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === "__custom__") {
+                            setWtCustomModel(true);
+                            if (
+                              (status?.agentModels?.[wtAgent] ?? []).some((m) => m.id === wtModel)
+                            ) {
+                              setWtModel("");
+                            }
+                          } else {
+                            setWtCustomModel(false);
+                            setWtModel(val);
+                          }
+                        }}
+                        aria-label={t.runnerModelLabel}
+                        className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                      >
+                        <option value="">{t.runnerModelDefaultOption}</option>
+                        {(status?.agentModels?.[wtAgent] ?? []).map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                            {m.label !== m.id ? ` (${m.id})` : ""}
+                            {m.isDefault ? ` · ${t.runnerModelDefaultBadge}` : ""}
+                          </option>
+                        ))}
+                        <option value="__custom__">{t.runnerModelCustomOption}</option>
+                      </select>
+                      {wtCustomModel && (
+                        <input
+                          type="text"
+                          value={wtModel}
+                          onChange={(e) => setWtModel(e.target.value)}
+                          placeholder={t.runnerModelCustomPlaceholder}
+                          className="caption-4 mt-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-1.5 font-mono text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
+                        {t.launchInitialPromptLabel}
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={wtPrompt}
+                        onChange={(e) => setWtPrompt(e.target.value)}
+                        placeholder={t.launchInitialPromptPlaceholder}
+                        className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                      />
+                    </div>
+                  </>
                 )}
               </form>
             )

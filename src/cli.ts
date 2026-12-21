@@ -539,7 +539,7 @@ function formatRequestBanner(payload: RequestSubmissionEvent): string {
   const { request, promptPath, prompt } = payload;
   const lines = [
     "==================== PLANLENS NEW REQUIREMENT ====================",
-    `Request: ${request.id} | Runner: ${request.runnerLabel} (${request.runnerId}) | At: ${request.createdAt}`,
+    `Request: ${request.id} | Runner: ${request.runnerLabel} (${request.runnerId})${request.model ? ` | Model: ${request.model}` : ""} | At: ${request.createdAt}`,
     `Saved file: ${promptPath}`,
     "",
     prompt.trimEnd(),

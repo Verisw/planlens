@@ -43,6 +43,7 @@ import {
   isDecisionEqual,
   isSignoffEqual,
   loadPreferredRunnerId,
+  loadPreferredRunnerModel,
   type NodeSignoff,
   type ProjectContextSnapshot,
   type ReconciledNode,
@@ -924,6 +925,7 @@ export const App: React.FC = () => {
       const prefId = loadPreferredRunnerId();
       const chosen = (prefId && available.find((r) => r.id === prefId)) || available[0];
       if (!chosen) return;
+      const prefModel = chosen.supportsModelSelection ? loadPreferredRunnerModel(chosen.id) : "";
       const res = await fetch(`${apiBase}/api/review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -934,6 +936,7 @@ export const App: React.FC = () => {
           submitToTerminal: true,
           locale,
           dispatchRunnerId: chosen.id,
+          ...(prefModel ? { dispatchModel: prefModel } : {}),
         }),
       });
       if (!res.ok) return;

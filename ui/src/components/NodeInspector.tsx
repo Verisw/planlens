@@ -21,6 +21,7 @@ import {
   HUMAN_STATE_META,
   type HumanNodeState,
   loadPreferredRunnerId,
+  loadPreferredRunnerModel,
   type NodeOriginKind,
   type NodeSignoff,
   type NodeTimelineEvent,
@@ -32,6 +33,7 @@ import {
   type RiskLevel,
   type RunnerInfo,
   savePreferredRunnerId,
+  savePreferredRunnerModel,
   type TryItResponse,
   type TryItSpec,
 } from "../types";
@@ -1115,6 +1117,8 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [dispatchRunners, setDispatchRunners] = useState<RunnerInfo[]>([]);
   const [dispatchRunnerId, setDispatchRunnerId] = useState<string>("");
+  const [dispatchModel, setDispatchModel] = useState<string>("");
+  const [dispatchCustomModel, setDispatchCustomModel] = useState(false);
   const [dispatchExtra, setDispatchExtra] = useState("");
   const [closingTerminal, setClosingTerminal] = useState(false);
   const [dispatching, setDispatching] = useState(false);
@@ -1160,10 +1164,32 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
     };
   }, [dispatchOpen, apiBase, mode.demo, mode.readonly]);
 
+  const selectedDispatchRunner = dispatchRunners.find((r) => r.id === dispatchRunnerId);
+
+  useEffect(() => {
+    if (!dispatchOpen || !selectedDispatchRunner?.supportsModelSelection) {
+      setDispatchModel("");
+      setDispatchCustomModel(false);
+      return;
+    }
+    const saved = loadPreferredRunnerModel(selectedDispatchRunner.id);
+    const presets = selectedDispatchRunner.models ?? [];
+    if (saved && !presets.some((m) => m.id === saved)) {
+      setDispatchCustomModel(true);
+      setDispatchModel(saved);
+    } else {
+      setDispatchCustomModel(false);
+      setDispatchModel(saved);
+    }
+  }, [dispatchOpen, selectedDispatchRunner]);
+
   const handleDispatchNode = async () => {
     if (!node || !dispatchRunnerId || dispatching) return;
     setDispatching(true);
     setDispatchError(null);
+    const effectiveModel = selectedDispatchRunner?.supportsModelSelection
+      ? dispatchModel.trim()
+      : "";
     try {
       const res = await fetch(`${apiBase}/api/nodes/dispatch`, {
         method: "POST",
@@ -1171,6 +1197,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
         body: JSON.stringify({
           nodeId: node.id,
           runnerId: dispatchRunnerId,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(dispatchExtra.trim() ? { extraInstruction: dispatchExtra.trim() } : {}),
           locale,
         }),
@@ -1185,9 +1212,14 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
         request: { runnerLabel: string };
       };
       savePreferredRunnerId(dispatchRunnerId);
+      if (selectedDispatchRunner?.supportsModelSelection) {
+        savePreferredRunnerModel(dispatchRunnerId, effectiveModel);
+      }
       setDispatchOpen(false);
       setDispatchExtra("");
-      onDispatched?.(`${t.dispatchToastOk} ${data.request.runnerLabel}`);
+      onDispatched?.(
+        `${t.dispatchToastOk} ${data.request.runnerLabel}${effectiveModel ? ` (${effectiveModel})` : ""}`,
+      );
     } catch (err: unknown) {
       setDispatchError(err instanceof Error ? err.message : t.unknownError);
     } finally {
@@ -1628,6 +1660,11 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                             <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--pl-badge-info-dot)]" />
                           )}
                         {node.activeExecution.runnerLabel}
+                        {node.activeExecution.model && (
+                          <span className="rounded border border-[var(--pl-border)] bg-[var(--pl-surface)] px-1.5 py-0 font-mono text-[var(--pl-text-secondary)]">
+                            {node.activeExecution.model}
+                          </span>
+                        )}
                         {" · "}
                         {node.activeExecution.status === "running"
                           ? t.requestStatusRunning
@@ -1727,6 +1764,54 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       {dispatching ? t.dispatchSubmittingBtn : t.dispatchSubmitBtn}
                     </button>
                   </div>
+                  {selectedDispatchRunner?.supportsModelSelection && (
+                    <div className="space-y-1.5">
+                      <select
+                        value={dispatchCustomModel ? "__custom__" : dispatchModel}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === "__custom__") {
+                            setDispatchCustomModel(true);
+                            if (
+                              (selectedDispatchRunner.models ?? []).some(
+                                (m) => m.id === dispatchModel,
+                              )
+                            ) {
+                              setDispatchModel("");
+                            }
+                          } else {
+                            setDispatchCustomModel(false);
+                            setDispatchModel(val);
+                            savePreferredRunnerModel(dispatchRunnerId, val);
+                          }
+                        }}
+                        aria-label={t.runnerModelLabel}
+                        className="caption-4 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-1.5 text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none"
+                      >
+                        <option value="">{t.runnerModelDefaultOption}</option>
+                        {(selectedDispatchRunner.models ?? []).map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                            {m.label !== m.id ? ` (${m.id})` : ""}
+                            {m.isDefault ? ` · ${t.runnerModelDefaultBadge}` : ""}
+                          </option>
+                        ))}
+                        <option value="__custom__">{t.runnerModelCustomOption}</option>
+                      </select>
+                      {dispatchCustomModel && (
+                        <input
+                          type="text"
+                          value={dispatchModel}
+                          onChange={(e) => {
+                            setDispatchModel(e.target.value);
+                            savePreferredRunnerModel(dispatchRunnerId, e.target.value);
+                          }}
+                          placeholder={t.runnerModelCustomPlaceholder}
+                          className="caption-4 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-1.5 font-mono text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none"
+                        />
+                      )}
+                    </div>
+                  )}
                   <input
                     type="text"
                     value={dispatchExtra}

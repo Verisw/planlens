@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Local-only blueprint visualizer, objective verification & long-horizon context workbench for AI coding agents",
   "type": "module",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "author": "Verisw",
   "repository": {
     "type": "git",
