@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
@@ -11,8 +11,13 @@ import {
 } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
 import {
   buildProjectContextSnapshot,
   defaultProjectContextConfig,
@@ -54,6 +59,7 @@ import {
   loadRequests,
   type RequirementRelationType,
   type RequirementRequest,
+  resolveExecutable,
   resolveRunnerById,
   saveRequests,
   spawnCliRunner,
@@ -371,6 +377,105 @@ function buildAssumptionLookup(
     }
   }
   return lookup;
+}
+
+function expandHomePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+async function pickLocalFolderNative(): Promise<{
+  path: string | null;
+  cancelled?: boolean;
+  supported: boolean;
+}> {
+  const promptTitle = "Select a project folder for PlanLens";
+  if (process.platform === "darwin") {
+    try {
+      const { stdout } = await execFileAsync(
+        "osascript",
+        ["-e", `POSIX path of (choose folder with prompt "${promptTitle}")`],
+        { timeout: 60_000, shell: false },
+      );
+      const raw = stdout.trim();
+      if (!raw) return { path: null, cancelled: true, supported: true };
+      const cleaned = raw.length > 1 ? raw.replace(/\/+$/, "") : raw;
+      return { path: cleaned, supported: true };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/user canceled|-128/i.test(msg)) {
+        return { path: null, cancelled: true, supported: true };
+      }
+      return { path: null, supported: false };
+    }
+  }
+
+  if (process.platform === "linux") {
+    const zenity = resolveExecutable("zenity");
+    if (zenity) {
+      try {
+        const { stdout } = await execFileAsync(
+          zenity,
+          ["--file-selection", "--directory", `--title=${promptTitle}`],
+          { timeout: 60_000, shell: false },
+        );
+        const cleaned = stdout.trim();
+        return cleaned
+          ? { path: cleaned, supported: true }
+          : { path: null, cancelled: true, supported: true };
+      } catch (err: unknown) {
+        const code = (err as { code?: number })?.code;
+        if (code === 1) return { path: null, cancelled: true, supported: true };
+        return { path: null, supported: false };
+      }
+    }
+    const kdialog = resolveExecutable("kdialog");
+    if (kdialog) {
+      try {
+        const { stdout } = await execFileAsync(
+          kdialog,
+          ["--getexistingdirectory", os.homedir(), "--title", promptTitle],
+          { timeout: 60_000, shell: false },
+        );
+        const cleaned = stdout.trim();
+        return cleaned
+          ? { path: cleaned, supported: true }
+          : { path: null, cancelled: true, supported: true };
+      } catch (err: unknown) {
+        const code = (err as { code?: number })?.code;
+        if (code === 1) return { path: null, cancelled: true, supported: true };
+        return { path: null, supported: false };
+      }
+    }
+    return { path: null, supported: false };
+  }
+
+  if (process.platform === "win32") {
+    try {
+      const { stdout } = await execFileAsync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-STA",
+          "-Command",
+          `Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = '${promptTitle}'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }`,
+        ],
+        { timeout: 60_000, shell: false },
+      );
+      const cleaned = stdout.trim();
+      return cleaned
+        ? { path: cleaned, supported: true }
+        : { path: null, cancelled: true, supported: true };
+    } catch {
+      return { path: null, supported: false };
+    }
+  }
+
+  return { path: null, supported: false };
 }
 
 function parseOptionalModel(raw: unknown): string | undefined {
@@ -1914,6 +2019,18 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       return;
     }
 
+    if (method === "POST" && pathname === "/api/projects/browse") {
+      if (demo || readonly) {
+        sendJson(res, 403, {
+          error: "Browsing local directories is disabled in demo or read-only mode",
+        });
+        return;
+      }
+      const picked = await pickLocalFolderNative();
+      sendJson(res, 200, picked);
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/projects/attach") {
       if (demo || readonly) {
         sendJson(res, 403, {
@@ -1925,12 +2042,12 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       if (!isRecord(rawBody) || typeof rawBody.path !== "string") {
         throw new HttpError(400, "path must be a non-empty string");
       }
-      const targetPath = rawBody.path.trim();
+      const targetPath = expandHomePath(rawBody.path);
       if (!targetPath || !existsSync(targetPath) || !statSync(targetPath).isDirectory()) {
         throw new HttpError(400, `Directory does not exist: ${targetPath}`);
       }
       const spawned = await spawnPlanlensWorker({ targetDir: targetPath });
-      sendJson(res, 201, spawned);
+      sendJson(res, 201, { ...spawned, label: path.basename(targetPath) });
       return;
     }
 
@@ -2078,7 +2195,8 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       }
 
       if (mode === "local-folder") {
-        const parentDir = typeof rawBody.parentDir === "string" ? rawBody.parentDir.trim() : "";
+        const parentDir =
+          typeof rawBody.parentDir === "string" ? expandHomePath(rawBody.parentDir) : "";
         const name = typeof rawBody.name === "string" ? rawBody.name.trim() : "";
         const title =
           typeof rawBody.title === "string" && rawBody.title.trim().length > 0

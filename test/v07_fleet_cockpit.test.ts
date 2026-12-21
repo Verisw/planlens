@@ -224,6 +224,47 @@ describe("planlens v0.7 route-c fleet cockpit & single-tab proxy", () => {
         fleet: Array<{ workspaceId: string }>;
       };
       expect(afterFleet.fleet.map((f) => f.workspaceId)).toEqual([beta!.workspaceId]);
+
+      // /api/projects/browse is blocked with 403 in demo mode (never pops GUI during tests)
+      const demoBrowseRes = await fetch(`${demoServer.url}/api/projects/browse`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      expect(demoBrowseRes.status).toBe(403);
+
+      // /api/projects/attach rejects missing directories cleanly
+      const missingAttachRes = await fetch(`${serverB.url}/api/projects/attach`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: path.join(regDir, "nonexistent-folder-xyz") }),
+      });
+      expect(missingAttachRes.status).toBe(400);
+
+      // /api/projects/attach attaches a standalone non-Orca folder and returns basename label
+      const standaloneDir = makeTempDir("planlens-standalone-");
+      initRepo(standaloneDir, "Standalone");
+      const attachRes = await fetch(`${serverB.url}/api/projects/attach`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: standaloneDir }),
+      });
+      expect(attachRes.status).toBe(201);
+      const attachBody = (await attachRes.json()) as {
+        workspaceId: string;
+        port: number;
+        pid?: number;
+        label?: string;
+      };
+      expect(attachBody.port).toBeGreaterThan(0);
+      expect(attachBody.label).toBe(path.basename(standaloneDir));
+      if (attachBody.pid) {
+        try {
+          process.kill(attachBody.pid, "SIGTERM");
+        } catch {
+          // ignore if already exited
+        }
+      }
     } finally {
       await demoServer.close();
       await serverB.close();

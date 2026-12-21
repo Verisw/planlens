@@ -483,6 +483,13 @@ export interface Messages {
   launchTabOrcaNew: string;
   launchTabLocalNew: string;
   launchOrcaUnavailable: string;
+  launchLocalAttachTitle: string;
+  launchLocalAttachDesc: string;
+  launchLocalAttachPlaceholder: string;
+  launchLocalBrowseBtn: string;
+  launchLocalBrowsingBtn: string;
+  launchLocalBrowseUnsupported: string;
+  launchOrcaSectionTitle: string;
   launchOrcaNoWorktrees: string;
   launchOrcaSearchPlaceholder: string;
   launchOrcaAttachedBadge: string;
@@ -1140,12 +1147,20 @@ export const MESSAGES: Record<Locale, Messages> = {
     launchProjectBtn: "+ Project",
     launchModalTitle: "Start or Attach Project",
     launchModalSubtitle:
-      "Connect an existing Orca worktree, spin up a new one, or initialize a fresh local repo.",
-    launchTabOrcaAttach: "Attach Orca Worktree",
+      "Attach any local directory or Orca worktree, spin up a new worktree, or initialize a fresh local repo.",
+    launchTabOrcaAttach: "Attach Existing",
     launchTabOrcaNew: "New Orca Worktree",
     launchTabLocalNew: "New Local Folder",
     launchOrcaUnavailable:
-      "Orca runtime is not reachable right now. You can still create a local project below.",
+      "Orca runtime not detected (optional). Attach any local project folder above or create a new local project.",
+    launchLocalAttachTitle: "Attach Any Local Directory",
+    launchLocalAttachDesc: "Works with any local Git repo or folder — no Orca required.",
+    launchLocalAttachPlaceholder: "/path/to/your-project or ~/projects/my-app",
+    launchLocalBrowseBtn: "Browse...",
+    launchLocalBrowsingBtn: "Choosing...",
+    launchLocalBrowseUnsupported:
+      "Native folder picker is unavailable here — paste the directory path directly.",
+    launchOrcaSectionTitle: "Orca Worktrees",
     launchOrcaNoWorktrees: "No matching Orca worktrees found.",
     launchOrcaSearchPlaceholder: "Filter by name, branch, or path...",
     launchOrcaAttachedBadge: "In Fleet",
@@ -1798,11 +1813,19 @@ export const MESSAGES: Record<Locale, Messages> = {
     launchProjectBtn: "+ 启动项目",
     launchModalTitle: "启动 / 接入项目",
     launchModalSubtitle:
-      "直接挂载已有 Orca 工作区、新建 Orca Worktree，或创建全新本地空项目并入舰队。",
-    launchTabOrcaAttach: "接入 Orca 工作区",
+      "接入任意本地项目目录或 Orca 工作区、新建 Orca Worktree，或创建全新本地空项目并入舰队。",
+    launchTabOrcaAttach: "接入已有项目",
     launchTabOrcaNew: "新建 Orca Worktree",
     launchTabLocalNew: "新建本地空项目",
-    launchOrcaUnavailable: "未检测到运行中的 Orca 运行时，仍可使用「新建本地空项目」。",
+    launchOrcaUnavailable:
+      "未检测到运行中的 Orca（可选），可直接在上方接入任意本地目录，或切换到「新建本地空项目」。",
+    launchLocalAttachTitle: "接入任意本地目录",
+    launchLocalAttachDesc: "支持任意本地 Git 仓库或文件夹，无需安装 Orca。",
+    launchLocalAttachPlaceholder: "/path/to/your-project 或 ~/projects/my-app",
+    launchLocalBrowseBtn: "选择目录",
+    launchLocalBrowsingBtn: "选择中...",
+    launchLocalBrowseUnsupported: "当前环境无法打开系统目录选择框，请直接粘贴项目绝对路径。",
+    launchOrcaSectionTitle: "Orca 工作区（快捷接入）",
     launchOrcaNoWorktrees: "没有匹配的 Orca 工作区。",
     launchOrcaSearchPlaceholder: "按名称、分支或路径搜索...",
     launchOrcaAttachedBadge: "已接入",

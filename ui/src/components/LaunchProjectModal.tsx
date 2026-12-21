@@ -28,6 +28,11 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Local attach form (works standalone without Orca)
+  const [localAttachPath, setLocalAttachPath] = useState("");
+  const [browsingFor, setBrowsingFor] = useState<"attach" | "parent" | null>(null);
+  const [browseNotice, setBrowseNotice] = useState<string | null>(null);
+
   // Orca new worktree form
   const [repoId, setRepoId] = useState("");
   const [wtName, setWtName] = useState("");
@@ -49,6 +54,9 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
     setLoading(true);
     setError(null);
     setSearch("");
+    setLocalAttachPath("");
+    setBrowsingFor(null);
+    setBrowseNotice(null);
     setWtName("");
     setWtGoal("");
     setWtAgent("");
@@ -73,16 +81,12 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
         if (data.defaultParentDir) {
           setParentDir((prev) => prev || data.defaultParentDir!);
         }
-        if (!data.available) {
-          setTab("local-new");
-        } else {
-          setTab("attach");
-        }
+        setTab("attach");
       })
       .catch((err: unknown) => {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : t.unknownError);
-          setTab("local-new");
+          setTab("attach");
         }
       })
       .finally(() => {
@@ -133,14 +137,62 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
         } | null;
         throw new Error(body?.error ?? `HTTP ${res.status}`);
       }
-      const data = (await res.json()) as { workspaceId: string };
-      onProjectReady({ workspaceId: data.workspaceId, label });
+      const data = (await res.json()) as { workspaceId: string; label?: string };
+      onProjectReady({ workspaceId: data.workspaceId, label: data.label || label });
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : t.unknownError);
     } finally {
       setAttachingPath(null);
     }
+  };
+
+  const handleBrowseFolder = async (target: "attach" | "parent") => {
+    if (browsingFor) return;
+    setBrowsingFor(target);
+    setBrowseNotice(null);
+    setError(null);
+    try {
+      const res = await fetch("/api/projects/browse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(body?.error ?? `HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as {
+        path: string | null;
+        cancelled?: boolean;
+        supported?: boolean;
+      };
+      if (data.path) {
+        if (target === "attach") {
+          setLocalAttachPath(data.path);
+        } else {
+          setParentDir(data.path);
+        }
+      } else if (data.supported === false) {
+        setBrowseNotice(t.launchLocalBrowseUnsupported);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : t.unknownError);
+    } finally {
+      setBrowsingFor(null);
+    }
+  };
+
+  const handleAttachLocalPath = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = localAttachPath.trim();
+    if (!trimmed || attachingPath) return;
+    const label =
+      trimmed
+        .replace(/[\\/]+$/, "")
+        .split(/[\\/]/)
+        .pop() || trimmed;
+    void handleAttach(trimmed, label);
   };
 
   const handleCreateOrca = async (e: React.FormEvent) => {
@@ -296,94 +348,146 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
               <div className="skeleton-block h-16 w-full rounded-xl" />
             </div>
           ) : tab === "attach" ? (
-            !status?.available ? (
-              <div className="caption-2 rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] p-4 text-[var(--pl-text-secondary)]">
-                {t.launchOrcaUnavailable}
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder={t.launchOrcaSearchPlaceholder}
-                  className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
-                />
-                {filteredWorktrees.length === 0 ? (
-                  <div className="caption-5 py-8 text-center text-[var(--pl-text-muted)]">
-                    {t.launchOrcaNoWorktrees}
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {filteredWorktrees.map((wt) => {
-                      const alreadyIn = Boolean(wt.attachedWorkspaceId);
-                      const isBusy = attachingPath === wt.path;
-                      return (
-                        <div
-                          key={wt.id}
-                          className="motion-surface flex items-center justify-between gap-3 rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] px-4 py-3 hover:border-[var(--pl-border-strong)]"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="title-4 truncate font-semibold text-[var(--pl-text-primary)]">
-                                {wt.displayName}
-                              </span>
-                              {alreadyIn && (
-                                <span className="caption-4 rounded-full border border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] px-2 py-0 text-[var(--pl-badge-success-text)]">
-                                  {t.launchOrcaAttachedBadge}
-                                </span>
-                              )}
-                              {wt.liveTerminalCount > 0 && (
-                                <span className="caption-5 rounded-full border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2 py-0 font-mono text-[var(--pl-text-muted)] tabular-nums">
-                                  {wt.liveTerminalCount} {t.orcaTerminalsSuffix}
-                                </span>
-                              )}
-                              {wt.liveAgents.map((ag) => (
-                                <span
-                                  key={ag}
-                                  className="caption-4 rounded-full border border-[var(--pl-badge-info-border)] bg-[var(--pl-badge-info-bg)] px-2 py-0 text-[var(--pl-badge-info-text)]"
-                                >
-                                  {ag}
-                                </span>
-                              ))}
-                            </div>
-                            <div className="caption-5 mt-0.5 truncate font-mono text-[var(--pl-text-faint)]">
-                              {wt.path}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={Boolean(attachingPath)}
-                            onClick={() => {
-                              if (alreadyIn && wt.attachedWorkspaceId) {
-                                onProjectReady({
-                                  workspaceId: wt.attachedWorkspaceId,
-                                  label: wt.displayName,
-                                });
-                                onClose();
-                              } else {
-                                void handleAttach(wt.path, wt.displayName);
-                              }
-                            }}
-                            className={`motion-surface button-xsm shrink-0 rounded-lg border px-3 py-1.5 whitespace-nowrap active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
-                              alreadyIn
-                                ? "border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] text-[var(--pl-text-primary)] hover:border-[var(--pl-border-strong)]"
-                                : "border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] text-[var(--pl-cta-text)] hover:bg-[var(--pl-cta-hover)]"
-                            }`}
-                          >
-                            {isBusy
-                              ? t.launchOrcaAttachingBtn
-                              : alreadyIn
-                                ? t.launchOrcaOpenExistingBtn
-                                : t.launchOrcaAttachBtn}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
+            <div className="space-y-4">
+              {/* Standalone local folder attach (works with or without Orca) */}
+              <form
+                onSubmit={handleAttachLocalPath}
+                className="space-y-2.5 rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] p-4"
+              >
+                <div>
+                  <h3 className="caption-3 font-semibold text-[var(--pl-text-primary)]">
+                    {t.launchLocalAttachTitle}
+                  </h3>
+                  <p className="caption-5 mt-0.5 text-[var(--pl-text-muted)]">
+                    {t.launchLocalAttachDesc}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={localAttachPath}
+                    onChange={(e) => setLocalAttachPath(e.target.value)}
+                    placeholder={t.launchLocalAttachPlaceholder}
+                    className="min-w-[200px] flex-1 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 font-mono text-xs text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={Boolean(browsingFor) || Boolean(attachingPath)}
+                    onClick={() => void handleBrowseFolder("attach")}
+                    className="motion-surface button-xsm shrink-0 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-3 py-2 text-[var(--pl-text-secondary)] whitespace-nowrap hover:border-[var(--pl-border-strong)] hover:text-[var(--pl-text-primary)] active:scale-[0.98] disabled:opacity-50"
+                  >
+                    {browsingFor === "attach" ? t.launchLocalBrowsingBtn : t.launchLocalBrowseBtn}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!localAttachPath.trim() || Boolean(attachingPath)}
+                    className="motion-surface button-xsm shrink-0 rounded-lg border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-3 py-2 text-[var(--pl-cta-text)] whitespace-nowrap hover:bg-[var(--pl-cta-hover)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {attachingPath && attachingPath === localAttachPath.trim()
+                      ? t.launchOrcaAttachingBtn
+                      : t.launchOrcaAttachBtn}
+                  </button>
+                </div>
+                {browseNotice && (
+                  <p className="caption-5 text-[var(--pl-badge-warn-text)]">{browseNotice}</p>
                 )}
-              </div>
-            )
+              </form>
+
+              {/* Optional Orca worktree quick-attach */}
+              {!status?.available ? (
+                <div className="caption-5 rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] px-4 py-3 text-[var(--pl-text-muted)]">
+                  {t.launchOrcaUnavailable}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="caption-4 font-semibold text-[var(--pl-text-secondary)]">
+                      {t.launchOrcaSectionTitle}
+                    </h3>
+                  </div>
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder={t.launchOrcaSearchPlaceholder}
+                    className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                  />
+                  {filteredWorktrees.length === 0 ? (
+                    <div className="caption-5 py-6 text-center text-[var(--pl-text-muted)]">
+                      {t.launchOrcaNoWorktrees}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {filteredWorktrees.map((wt) => {
+                        const alreadyIn = Boolean(wt.attachedWorkspaceId);
+                        const isBusy = attachingPath === wt.path;
+                        return (
+                          <div
+                            key={wt.id}
+                            className="motion-surface flex items-center justify-between gap-3 rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] px-4 py-3 hover:border-[var(--pl-border-strong)]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="title-4 truncate font-semibold text-[var(--pl-text-primary)]">
+                                  {wt.displayName}
+                                </span>
+                                {alreadyIn && (
+                                  <span className="caption-4 rounded-full border border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] px-2 py-0 text-[var(--pl-badge-success-text)]">
+                                    {t.launchOrcaAttachedBadge}
+                                  </span>
+                                )}
+                                {wt.liveTerminalCount > 0 && (
+                                  <span className="caption-5 rounded-full border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2 py-0 font-mono text-[var(--pl-text-muted)] tabular-nums">
+                                    {wt.liveTerminalCount} {t.orcaTerminalsSuffix}
+                                  </span>
+                                )}
+                                {wt.liveAgents.map((ag) => (
+                                  <span
+                                    key={ag}
+                                    className="caption-4 rounded-full border border-[var(--pl-badge-info-border)] bg-[var(--pl-badge-info-bg)] px-2 py-0 text-[var(--pl-badge-info-text)]"
+                                  >
+                                    {ag}
+                                  </span>
+                                ))}
+                              </div>
+                              <div className="caption-5 mt-0.5 truncate font-mono text-[var(--pl-text-faint)]">
+                                {wt.path}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={Boolean(attachingPath)}
+                              onClick={() => {
+                                if (alreadyIn && wt.attachedWorkspaceId) {
+                                  onProjectReady({
+                                    workspaceId: wt.attachedWorkspaceId,
+                                    label: wt.displayName,
+                                  });
+                                  onClose();
+                                } else {
+                                  void handleAttach(wt.path, wt.displayName);
+                                }
+                              }}
+                              className={`motion-surface button-xsm shrink-0 rounded-lg border px-3 py-1.5 whitespace-nowrap active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
+                                alreadyIn
+                                  ? "border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] text-[var(--pl-text-primary)] hover:border-[var(--pl-border-strong)]"
+                                  : "border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] text-[var(--pl-cta-text)] hover:bg-[var(--pl-cta-hover)]"
+                              }`}
+                            >
+                              {isBusy
+                                ? t.launchOrcaAttachingBtn
+                                : alreadyIn
+                                  ? t.launchOrcaOpenExistingBtn
+                                  : t.launchOrcaAttachBtn}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           ) : tab === "orca-new" ? (
             !status?.available ? (
               <div className="caption-2 rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] p-4 text-[var(--pl-text-secondary)]">
@@ -526,13 +630,26 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                 <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
                   {t.launchParentDirLabel}
                 </label>
-                <input
-                  type="text"
-                  required
-                  value={parentDir}
-                  onChange={(e) => setParentDir(e.target.value)}
-                  className="w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 font-mono text-xs text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={parentDir}
+                    onChange={(e) => setParentDir(e.target.value)}
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 font-mono text-xs text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={Boolean(browsingFor)}
+                    onClick={() => void handleBrowseFolder("parent")}
+                    className="motion-surface button-xsm shrink-0 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-3 py-2 text-[var(--pl-text-secondary)] whitespace-nowrap hover:border-[var(--pl-border-strong)] hover:text-[var(--pl-text-primary)] active:scale-[0.98] disabled:opacity-50"
+                  >
+                    {browsingFor === "parent" ? t.launchLocalBrowsingBtn : t.launchLocalBrowseBtn}
+                  </button>
+                </div>
+                {browseNotice && (
+                  <p className="caption-5 mt-1 text-[var(--pl-badge-warn-text)]">{browseNotice}</p>
+                )}
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
