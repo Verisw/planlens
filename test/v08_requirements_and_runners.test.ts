@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, inject, it } from "vitest";
 import { buildCliRunnerArgs, validateModelId } from "../src/engine/runners.js";
 import { startServer } from "../src/server/httpServer.js";
 
@@ -356,7 +356,7 @@ describe("planlens v0.8 requirement inbox & pluggable multi-AI runners", () => {
 
     const serverA = await startServer({ cwd: dirA, port: 0 });
     const serverB = await startServer({ cwd: dirB, port: 0 });
-    const cliPath = path.resolve(process.cwd(), "dist", "cli.js");
+    const cliPath = path.join(inject("compiledDir"), "cli.js");
 
     try {
       const fleetRes = await fetch(`${serverA.url}/api/fleet`);

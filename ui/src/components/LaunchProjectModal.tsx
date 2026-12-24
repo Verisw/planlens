@@ -1,6 +1,10 @@
 import type React from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useDialogFocus } from "../dialogFocus";
+import { UnsavedPrompt, useLeaveGuard, useUnsaved } from "../drafts";
 import { type Locale, MESSAGES } from "../i18n";
+import { ask, reasonOf } from "../service";
+import { fill } from "../statusLines";
 import type { OrcaStatusResponse } from "../types";
 import { XIcon } from "./Icons";
 
@@ -27,6 +31,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
   const [attachingPath, setAttachingPath] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialog = useDialogFocus<HTMLDivElement>(open);
 
   // Local attach form (works standalone without Orca)
   const [localAttachPath, setLocalAttachPath] = useState("");
@@ -48,6 +53,9 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
   const [localTitle, setLocalTitle] = useState("");
   const [localGoal, setLocalGoal] = useState("");
 
+  // Read through a ref, so that switching language does not clear the forms.
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -67,11 +75,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
     setLocalTitle("");
     setLocalGoal("");
 
-    fetch("/api/orca/status", { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return (await res.json()) as OrcaStatusResponse;
-      })
+    ask<OrcaStatusResponse>({ locale: localeRef.current }, "/api/orca/status")
       .then((data) => {
         if (cancelled) return;
         setStatus(data);
@@ -85,7 +89,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : t.unknownError);
+          setError(reasonOf(err));
           setTab("attach");
         }
       })
@@ -96,16 +100,27 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, t.unknownError]);
+  }, [open]);
+
+  const dirty =
+    open &&
+    [wtName, wtGoal, wtPrompt, folderName, localTitle, localGoal, localAttachPath].some(
+      (value) => value.trim() !== "",
+    );
+  useUnsaved(dirty);
+  const leaving = useLeaveGuard(() => dirty);
+  const requestClose = () => leaving.guard(onClose);
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") requestCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   const filteredWorktrees = useMemo(() => {
     const list = status?.worktrees ?? [];
@@ -126,22 +141,15 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
     setAttachingPath(wtPath);
     setError(null);
     try {
-      const res = await fetch("/api/projects/attach", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: wtPath }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as { workspaceId: string; label?: string };
+      const data = await ask<{ workspaceId: string; label?: string }>(
+        { locale },
+        "/api/projects/attach",
+        { path: wtPath },
+      );
       onProjectReady({ workspaceId: data.workspaceId, label: data.label || label });
       onClose();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
+      setError(reasonOf(err));
     } finally {
       setAttachingPath(null);
     }
@@ -153,20 +161,11 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
     setBrowseNotice(null);
     setError(null);
     try {
-      const res = await fetch("/api/projects/browse", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as {
-        path: string | null;
-        cancelled?: boolean;
-        supported?: boolean;
-      };
+      const data = await ask<{ path: string | null; supported?: boolean }>(
+        { locale },
+        "/api/projects/browse",
+        {},
+      );
       if (data.path) {
         if (target === "attach") {
           setLocalAttachPath(data.path);
@@ -177,7 +176,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
         setBrowseNotice(t.launchLocalBrowseUnsupported);
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
+      setError(reasonOf(err));
     } finally {
       setBrowsingFor(null);
     }
@@ -201,30 +200,24 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
     setSubmitting(true);
     setError(null);
     try {
-      const res = await fetch("/api/projects/create", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const { workspaceId } = await ask<{ workspaceId: string }>(
+        { locale },
+        "/api/projects/create",
+        {
           mode: "orca-worktree",
+          locale,
           repoId,
           name: wtName.trim(),
           ...(wtGoal.trim() ? { goal: wtGoal.trim() } : {}),
           ...(wtAgent ? { agent: wtAgent } : {}),
           ...(wtAgent && wtModel.trim() ? { model: wtModel.trim() } : {}),
           ...(wtPrompt.trim() ? { initialPrompt: wtPrompt.trim() } : {}),
-        }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as { workspaceId: string };
-      onProjectReady({ workspaceId: data.workspaceId, label: wtName.trim() });
+        },
+      );
+      onProjectReady({ workspaceId, label: wtName.trim() });
       onClose();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
+      setError(reasonOf(err));
     } finally {
       setSubmitting(false);
     }
@@ -236,31 +229,22 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
     setSubmitting(true);
     setError(null);
     try {
-      const res = await fetch("/api/projects/create", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const label = localTitle.trim() || folderName.trim();
+      const { workspaceId } = await ask<{ workspaceId: string }>(
+        { locale },
+        "/api/projects/create",
+        {
           mode: "local-folder",
           parentDir: parentDir.trim(),
           name: folderName.trim(),
-          title: localTitle.trim() || folderName.trim(),
+          title: label,
           ...(localGoal.trim() ? { goal: localGoal.trim() } : {}),
-        }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as { workspaceId: string };
-      onProjectReady({
-        workspaceId: data.workspaceId,
-        label: localTitle.trim() || folderName.trim(),
-      });
+        },
+      );
+      onProjectReady({ workspaceId, label });
       onClose();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
+      setError(reasonOf(err));
     } finally {
       setSubmitting(false);
     }
@@ -268,11 +252,13 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
 
   return (
     <div
-      className="motion-backdrop fixed inset-0 z-50 flex items-center justify-center bg-[var(--pl-backdrop)] p-4 backdrop-blur-sm"
+      ref={dialog}
+      tabIndex={-1}
+      className="motion-backdrop fixed inset-0 z-50 flex items-center justify-center bg-[var(--pl-backdrop)] p-4 backdrop-blur-sm focus:outline-none"
       role="dialog"
       aria-modal="true"
       aria-labelledby="launch-project-modal-title"
-      onClick={onClose}
+      onClick={requestClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -280,25 +266,18 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
       >
         <div className="flex items-start justify-between gap-3 border-b border-[var(--pl-border)] px-6 py-4">
           <div>
-            <div className="flex items-center gap-2">
-              <h2
-                id="launch-project-modal-title"
-                className="title-3 font-semibold text-[var(--pl-text-primary)]"
-              >
-                {t.launchModalTitle}
-              </h2>
-              {status?.available && status.appVersion && (
-                <span className="caption-4 rounded-full border border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] px-2 py-0 font-mono text-[var(--pl-badge-success-text)]">
-                  Orca v{status.appVersion}
-                </span>
-              )}
-            </div>
+            <h2
+              id="launch-project-modal-title"
+              className="title-3 font-semibold text-[var(--pl-text-primary)]"
+            >
+              {t.launchModalTitle}
+            </h2>
             <p className="caption-5 mt-0.5 text-[var(--pl-text-muted)]">{t.launchModalSubtitle}</p>
           </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label={t.cancel}
+            onClick={requestClose}
+            aria-label={t.homeClosePanel}
             className="motion-surface rounded-lg p-1.5 text-[var(--pl-text-muted)] hover:bg-[var(--pl-surface-hover)] hover:text-[var(--pl-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
           >
             <XIcon className="h-4 w-4" />
@@ -438,7 +417,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                                 )}
                                 {wt.liveTerminalCount > 0 && (
                                   <span className="caption-5 rounded-full border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2 py-0 font-mono text-[var(--pl-text-muted)] tabular-nums">
-                                    {wt.liveTerminalCount} {t.orcaTerminalsSuffix}
+                                    {fill(t.orcaTerminalsOpen, { n: wt.liveTerminalCount })}
                                   </span>
                                 )}
                                 {wt.liveAgents.map((ag) => (
@@ -459,11 +438,14 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                               disabled={Boolean(attachingPath)}
                               onClick={() => {
                                 if (alreadyIn && wt.attachedWorkspaceId) {
-                                  onProjectReady({
+                                  const params = {
                                     workspaceId: wt.attachedWorkspaceId,
                                     label: wt.displayName,
+                                  };
+                                  leaving.guard(() => {
+                                    onProjectReady(params);
+                                    onClose();
                                   });
-                                  onClose();
                                 } else {
                                   void handleAttach(wt.path, wt.displayName);
                                 }
@@ -491,7 +473,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
           ) : tab === "orca-new" ? (
             !status?.available ? (
               <div className="caption-2 rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] p-4 text-[var(--pl-text-secondary)]">
-                {t.launchOrcaUnavailable}
+                {t.launchOrcaMissing}
               </div>
             ) : (
               <form
@@ -499,10 +481,8 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                 onSubmit={(e) => void handleCreateOrca(e)}
                 className="space-y-3"
               >
-                <div>
-                  <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                    {t.launchRepoLabel}
-                  </label>
+                <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+                  <span className="block">{t.launchRepoLabel}</span>
                   <select
                     value={repoId}
                     onChange={(e) => setRepoId(e.target.value)}
@@ -514,11 +494,9 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                       </option>
                     ))}
                   </select>
-                </div>
-                <div>
-                  <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                    {t.launchWorktreeNameLabel}
-                  </label>
+                </label>
+                <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+                  <span className="block">{t.launchWorktreeNameLabel}</span>
                   <input
                     type="text"
                     required
@@ -527,11 +505,9 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                     placeholder={t.launchWorktreeNamePlaceholder}
                     className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
                   />
-                </div>
-                <div>
-                  <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                    {t.launchProjectGoalLabel}
-                  </label>
+                </label>
+                <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+                  <span className="block">{t.launchProjectGoalLabel}</span>
                   <input
                     type="text"
                     value={wtGoal}
@@ -539,11 +515,9 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                     placeholder={t.launchProjectGoalPlaceholder}
                     className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
                   />
-                </div>
-                <div>
-                  <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                    {t.launchInitialAgentLabel}
-                  </label>
+                </label>
+                <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+                  <span className="block">{t.launchInitialAgentLabel}</span>
                   <select
                     value={wtAgent}
                     onChange={(e) => {
@@ -558,7 +532,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                     <option value="codex">Codex CLI</option>
                     <option value="antigravity">Antigravity</option>
                   </select>
-                </div>
+                </label>
                 {wtAgent && (
                   <>
                     <div>
@@ -604,10 +578,8 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                         />
                       )}
                     </div>
-                    <div>
-                      <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                        {t.launchInitialPromptLabel}
-                      </label>
+                    <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+                      <span className="block">{t.launchInitialPromptLabel}</span>
                       <textarea
                         rows={2}
                         value={wtPrompt}
@@ -615,7 +587,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                         placeholder={t.launchInitialPromptPlaceholder}
                         className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
                       />
-                    </div>
+                    </label>
                   </>
                 )}
               </form>
@@ -627,11 +599,15 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
               className="space-y-3"
             >
               <div>
-                <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
+                <label
+                  htmlFor="launch-parent-dir"
+                  className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]"
+                >
                   {t.launchParentDirLabel}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
+                    id="launch-parent-dir"
                     type="text"
                     required
                     value={parentDir}
@@ -652,10 +628,8 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                 )}
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                    {t.launchFolderNameLabel}
-                  </label>
+                <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+                  <span className="block">{t.launchFolderNameLabel}</span>
                   <input
                     type="text"
                     required
@@ -664,11 +638,9 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                     placeholder="my-new-tool"
                     className="w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 font-mono text-xs text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
                   />
-                </div>
-                <div>
-                  <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                    {t.launchProjectTitleLabel}
-                  </label>
+                </label>
+                <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+                  <span className="block">{t.launchProjectTitleLabel}</span>
                   <input
                     type="text"
                     value={localTitle}
@@ -676,12 +648,10 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                     placeholder={folderName || "My Tool"}
                     className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
                   />
-                </div>
-              </div>
-              <div>
-                <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                  {t.launchProjectGoalLabel}
                 </label>
+              </div>
+              <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+                <span className="block">{t.launchProjectGoalLabel}</span>
                 <input
                   type="text"
                   value={localGoal}
@@ -689,7 +659,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
                   placeholder={t.launchProjectGoalPlaceholder}
                   className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
                 />
-              </div>
+              </label>
             </form>
           )}
         </div>
@@ -697,7 +667,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
         <div className="flex items-center justify-end gap-2 border-t border-[var(--pl-border)] bg-[var(--pl-surface)] px-6 py-4">
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             className="motion-surface button-xsm rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-3 py-2 text-[var(--pl-text-secondary)] hover:border-[var(--pl-border-strong)] hover:text-[var(--pl-text-primary)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
           >
             {t.cancel}
@@ -724,6 +694,7 @@ export const LaunchProjectModal: React.FC<LaunchProjectModalProps> = ({
           )}
         </div>
       </div>
+      {leaving.asking && <UnsavedPrompt t={t} onKeep={leaving.keep} onDiscard={leaving.discard} />}
     </div>
   );
 };

@@ -1,7 +1,9 @@
 /* planlens-ignore-file */
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { type ChangedFileInfo, getAddedLines } from "./gitInspector.js";
+import type { AddedLine } from "./gitInspector.js";
+import { maskKnownSecrets } from "./knownSecrets.js";
+import { redactSecrets } from "./secretPatterns.js";
 
 export interface HonestyFinding {
   path: string;
@@ -50,6 +52,8 @@ const TEST_SKIP_RULE: MarkerRule = {
 };
 
 const MAX_SNIPPET_LENGTH = 200;
+/** Of a line without end, such as minified code, the rest is never shown. */
+const MAX_LINE_LENGTH = 4_000;
 
 function normalizePath(filePath: string): string {
   return filePath.replace(/\\/g, "/");
@@ -60,20 +64,19 @@ export function isTestFile(filePath: string): boolean {
   return TEST_DIR_RE.test(normalized) || TEST_EXT_RE.test(normalized);
 }
 
-export function isIgnoredScanFile(filePath: string): boolean {
-  const normalized = normalizePath(filePath);
-  return isTestFile(normalized) || DOC_EXT_RE.test(normalized);
-}
-
+/** `hide` masks a line before it is cut: half a secret is no longer recognised. */
 export function scanAddedLinesForFindings(
   filePath: string,
   lines: Array<{ line: number; text: string }>,
+  hide: (text: string) => string = (text) => text,
 ): HonestyFinding[] {
   const normalized = normalizePath(filePath);
   if (DOC_EXT_RE.test(normalized)) {
     return [];
   }
 
+  const snippetOf = (text: string) =>
+    hide(text.trim().slice(0, MAX_LINE_LENGTH)).slice(0, MAX_SNIPPET_LENGTH);
   const testFile = isTestFile(normalized);
   const findings: HonestyFinding[] = [];
   for (const entry of lines) {
@@ -86,7 +89,7 @@ export function scanAddedLinesForFindings(
           path: normalized,
           line: entry.line,
           marker: TEST_SKIP_RULE.marker,
-          snippet: entry.text.trim().slice(0, MAX_SNIPPET_LENGTH),
+          snippet: snippetOf(entry.text),
         });
       }
       continue;
@@ -103,7 +106,7 @@ export function scanAddedLinesForFindings(
         path: normalized,
         line: entry.line,
         marker: matchedMarkers.join(", "),
-        snippet: entry.text.trim().slice(0, MAX_SNIPPET_LENGTH),
+        snippet: snippetOf(entry.text),
       });
     }
   }
@@ -121,20 +124,16 @@ async function hasIgnoreFilePragma(cwd: string, relPath: string): Promise<boolea
 
 export async function scanChangedFiles(
   cwd: string,
-  files: ChangedFileInfo[],
-  baseRef: string,
+  added: ReadonlyMap<string, AddedLine[]>,
 ): Promise<HonestyFinding[]> {
   const allFindings: HonestyFinding[] = [];
+  const hide = (text: string) => redactSecrets(maskKnownSecrets(cwd, text));
 
-  for (const file of files) {
-    if (file.status === "deleted") continue;
-    if (DOC_EXT_RE.test(normalizePath(file.path))) continue;
-    if (await hasIgnoreFilePragma(cwd, file.path)) continue;
+  for (const [file, lines] of added) {
+    if (DOC_EXT_RE.test(normalizePath(file))) continue;
+    if (await hasIgnoreFilePragma(cwd, file)) continue;
 
-    const addedLines = await getAddedLines(cwd, file.path, baseRef, file.status === "untracked");
-    if (addedLines.length === 0) continue;
-
-    allFindings.push(...scanAddedLinesForFindings(file.path, addedLines));
+    allFindings.push(...scanAddedLinesForFindings(file, lines, hide));
   }
 
   return allFindings;

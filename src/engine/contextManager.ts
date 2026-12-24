@@ -1,9 +1,21 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { describeFinding, type FindingKind } from "./findingTexts.js";
 import { matchGlob } from "./glob.js";
-import type { ReconciledNode, WorkbenchSnapshot } from "./reconciler.js";
+import { isFromRepository, ownRecords, readJournal } from "./journal.js";
+import { maskKnownSecrets } from "./knownSecrets.js";
+import {
+  isFinished,
+  isFinishedButFailing,
+  type ReconciledNode,
+  type WorkbenchSnapshot,
+} from "./reconciler.js";
+import { cleanForbidden } from "./ruleScan.js";
+import { deriveRules, isInForce, listConflicts, ownFirst, type Rule } from "./rules.js";
+import { renderRules, ruleIndexLine, ruleLine, ruleMark } from "./ruleText.js";
 import { atomicWriteJson, atomicWriteText, type BlueprintIteration } from "./schema.js";
+import { explainCommands } from "./selfCommand.js";
 
 export type ProjectInvariantCategory = "architecture" | "product" | "ui" | "quality" | "boundary";
 
@@ -15,10 +27,14 @@ export interface ProjectInvariant {
   rule: string;
   category: ProjectInvariantCategory;
   paths?: string[];
+  /** Words, or `/patterns/`, that newly added code must not contain. */
+  forbid?: string[];
   promotedFromDecisionId?: string;
   supersededBy?: string;
   enabled: boolean;
   createdAt: string;
+  /** Git tracks the file it is in, so whoever wrote the repository wrote it. Never saved. */
+  cameWithRepository?: true;
 }
 
 export interface ProjectContextConfig {
@@ -28,6 +44,8 @@ export interface ProjectContextConfig {
   driftPolicy: ContextDriftPolicy;
   invariants: ProjectInvariant[];
   updatedAt?: string;
+  /** context.json exists but cannot be read; the rules above are defaults, not the project's. Never saved. */
+  loadError?: string;
 }
 
 export interface ContextLockedDecision {
@@ -39,8 +57,7 @@ export interface ContextLockedDecision {
   selectedOption?: string;
   note?: string;
   iterationId?: string;
-  settled?: boolean;
-  promoted?: boolean;
+  decidedAt?: string;
 }
 
 export interface ContextNodeContract {
@@ -67,46 +84,26 @@ export interface ContextActiveWorkItem {
   contextOutdated: boolean;
 }
 
-export type ContextSyncIssueCategory =
-  | "stale_accepted"
-  | "outdated_dispatch"
-  | "rework_active"
-  | "unfilled_node"
-  | "file_overlap"
-  | "scope_drift"
-  | "missing_verify"
-  | "no_invariants"
-  | "budget_compacted"
-  | "tier1_bloat";
-
 export interface ContextSyncIssue {
   id: string;
-  category: ContextSyncIssueCategory;
+  category: FindingKind;
   severity: "high" | "medium" | "low";
   title: string;
+  /** What helps. */
+  remediation: string;
   detail: string;
   nodeIds: string[];
-  remediation: string;
 }
 
 export interface ContextHealthReport {
-  score: number;
+  /** drifted: something serious. The owner can have it stop new work, see `driftPolicy`. */
   status: "synced" | "attention" | "drifted";
+  /** The serious ones first. */
   issues: ContextSyncIssue[];
   metrics: {
-    invariantCount: number;
-    enabledInvariantCount: number;
+    ruleCount: number;
     lockedDecisionCount: number;
     acceptedContractCount: number;
-    staleAcceptedCount: number;
-    activeWorkCount: number;
-    unfilledNodeCount: number;
-    outdatedDispatchCount: number;
-    fileOverlapCount: number;
-    scopeDriftCount: number;
-    globalInvariantCount?: number;
-    scopedInvariantCount?: number;
-    settledDecisionCount?: number;
   };
 }
 
@@ -117,17 +114,15 @@ export interface CompiledContextPacket {
   truncated: boolean;
   compactedNodeCount: number;
   omittedNodeCount: number;
-  includedSections: string[];
-  tier1Tokens?: number;
-  tier1TokenRatio?: number;
   tier1TrimmedCount?: number;
-  skippedScopedInvariantsCount?: number;
-  settledDecisionCount?: number;
+  skippedRuleCount?: number;
   foldedIterationCount?: number;
 }
 
 export interface ProjectContextSnapshot {
   config: ProjectContextConfig;
+  /** See `listUnreadableRules`. */
+  unreadableRules: string[];
   contextHash: string;
   contextPackPath: string;
   contextPackSynced: boolean;
@@ -166,6 +161,9 @@ const MIN_TOKEN_BUDGET = 800;
 const MAX_TOKEN_BUDGET = 8000;
 const DEFAULT_TOKEN_BUDGET = 2400;
 
+/** Bump when packet rules change, so packs written by older versions read as out of sync. */
+const PACK_FORMAT_MARK = "<!-- planlens-pack:6 -->";
+
 const CJK_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/g;
 
 export function getContextConfigPath(cwd: string): string {
@@ -188,6 +186,8 @@ export function writeIterationArchive(
     nodes: ReconciledNode[];
     lockedDecisions: ContextLockedDecision[];
     locale?: "zh" | "en";
+    /** Rebuilt later from today's blueprint rather than written at delivery time. */
+    backfilled?: boolean;
   },
 ): string {
   const zh = (params.locale ?? "zh") === "zh";
@@ -195,6 +195,8 @@ export function writeIterationArchive(
   const nodeIdSet = new Set(iteration.nodeIds);
   const iterNodes = nodes.filter((n) => nodeIdSet.has(n.id) || n.iterationId === iteration.id);
   const iterDecisions = lockedDecisions.filter((d) => nodeIdSet.has(d.nodeId));
+  const foundIds = new Set(iterNodes.map((n) => n.id));
+  const missingIds = iteration.nodeIds.filter((id) => !foundIds.has(id));
   const shortSha = iteration.commitSha ? iteration.commitSha.slice(0, 7) : "";
 
   const lines: string[] = [
@@ -203,6 +205,18 @@ export function writeIterationArchive(
     `- **${zh ? "交付时间" : "Delivered at"}:** ${iteration.deliveredAt}`,
     ...(shortSha ? [`- **${zh ? "Commit" : "Commit"}:** \`${shortSha}\``] : []),
     `- **${zh ? "包含能力" : "Capabilities"}:** ${iterNodes.length}`,
+    ...(params.backfilled
+      ? [
+          zh
+            ? "- **事后补写：** 交付当时没有留下存档，以下内容按补写时的蓝图整理，可能与交付当时不同。"
+            : "- **Backfilled:** no archive was written at delivery; this reflects the blueprint at rebuild time.",
+        ]
+      : []),
+    ...(missingIds.length > 0
+      ? [
+          `- **${zh ? "蓝图中已不存在的里程碑" : "Milestones no longer in the blueprint"}:** ${missingIds.map((id) => `\`${id}\``).join(", ")}`,
+        ]
+      : []),
     "",
     `## ${zh ? "已交付里程碑契约" : "Delivered Milestone Contracts"}`,
   ];
@@ -233,7 +247,10 @@ export function writeIterationArchive(
   }
 
   const safeId = iteration.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  atomicWriteText(getIterationArchivePath(cwd, iteration.id), `${lines.join("\n").trimEnd()}\n`);
+  atomicWriteText(
+    getIterationArchivePath(cwd, iteration.id),
+    maskKnownSecrets(cwd, `${lines.join("\n").trimEnd()}\n`),
+  );
   return `.planlens/iterations/${safeId}.md`;
 }
 
@@ -341,6 +358,14 @@ export function validateProjectContextConfig(raw: unknown): ProjectContextConfig
       if (cleaned.length > 0) paths = cleaned;
     }
 
+    let forbid: string[];
+    try {
+      forbid = cleanForbidden(entry.forbid);
+    } catch (err: unknown) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Invalid invariants[${i}].forbid: ${reason}`);
+    }
+
     const promotedFromDecisionId =
       typeof entry.promotedFromDecisionId === "string" &&
       entry.promotedFromDecisionId.trim().length > 0
@@ -357,6 +382,7 @@ export function validateProjectContextConfig(raw: unknown): ProjectContextConfig
       rule,
       category,
       ...(paths ? { paths } : {}),
+      ...(forbid.length > 0 ? { forbid } : {}),
       ...(promotedFromDecisionId ? { promotedFromDecisionId } : {}),
       ...(supersededBy ? { supersededBy } : {}),
       enabled,
@@ -384,9 +410,18 @@ export function loadProjectContextConfig(cwd: string): ProjectContextConfig {
   }
   try {
     const raw = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
-    return validateProjectContextConfig(raw);
-  } catch {
-    return defaultProjectContextConfig();
+    const config = validateProjectContextConfig(raw);
+    if (config.invariants.length === 0 || !isFromRepository(cwd, configPath)) return config;
+    const invariants = config.invariants.map((item) => ({
+      ...item,
+      cameWithRepository: true as const,
+    }));
+    return { ...config, invariants };
+  } catch (err: unknown) {
+    return {
+      ...defaultProjectContextConfig(),
+      loadError: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -396,8 +431,12 @@ export function saveProjectContextConfig(cwd: string, rawConfig: unknown): Proje
     ...validated,
     updatedAt: new Date().toISOString(),
   };
-  atomicWriteJson(getContextConfigPath(cwd), stamped);
-  return stamped;
+  const configPath = getContextConfigPath(cwd);
+  // The rules in it would be replaced by whatever little the caller could read.
+  const { loadError } = loadProjectContextConfig(cwd);
+  if (loadError) throw new Error(`Repair ${configPath} before saving: ${loadError}`);
+  atomicWriteJson(configPath, stamped);
+  return loadProjectContextConfig(cwd);
 }
 
 export function estimateTokens(text: string): number {
@@ -408,35 +447,17 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjkCount * 0.75 + otherCount * 0.25);
 }
 
-export function computeContextHash(params: {
+function computeContextHash(params: {
   goal?: string;
   baseRef?: string;
-  invariants: ProjectInvariant[];
-  lockedDecisions: ContextLockedDecision[];
+  rules: Rule[];
   acceptedContracts: ContextNodeContract[];
   generalNotes?: string;
 }): string {
   const canonical = {
     goal: (params.goal ?? "").trim(),
     baseRef: (params.baseRef ?? "").trim(),
-    invariants: params.invariants
-      .filter((inv) => inv.enabled && !inv.supersededBy)
-      .map((inv) => ({
-        id: inv.id,
-        category: inv.category,
-        title: inv.title.trim(),
-        rule: inv.rule.trim(),
-        ...(inv.paths && inv.paths.length > 0 ? { paths: [...inv.paths].sort() } : {}),
-      }))
-      .sort((a, b) => a.id.localeCompare(b.id)),
-    lockedDecisions: params.lockedDecisions
-      .map((d) => ({
-        assumptionId: d.assumptionId,
-        action: d.action,
-        selectedOption: (d.selectedOption ?? "").trim(),
-        note: (d.note ?? "").trim(),
-      }))
-      .sort((a, b) => a.assumptionId.localeCompare(b.assumptionId)),
+    rules: params.rules.filter(isInForce).map(ruleMark).sort(),
     acceptedContracts: params.acceptedContracts
       .map((c) => ({
         nodeId: c.nodeId,
@@ -511,10 +532,14 @@ function shortenText(text: string, maxLen: number): string {
   return `${cleaned.slice(0, maxLen - 1)}…`;
 }
 
-export function compileContextPacket(params: {
+function compileContextPacket(params: {
   snapshot: WorkbenchSnapshot;
   config: ProjectContextConfig;
-  lockedDecisions: ContextLockedDecision[];
+  unreadableRules: string[];
+  /** Those in force. */
+  rules: Rule[];
+  /** Where the commands named in the text are to be run. */
+  projectRoot: string;
   acceptedContracts: ContextNodeContract[];
   activeWork: ContextActiveWorkItem[];
   contextHash: string;
@@ -522,11 +547,14 @@ export function compileContextPacket(params: {
   dependsOnNodeIds?: string[];
   locale?: "zh" | "en";
 }): CompiledContextPacket {
-  const zh = (params.locale ?? "zh") === "zh";
+  const locale = params.locale ?? "zh";
+  const zh = locale === "zh";
   const {
     snapshot,
     config,
-    lockedDecisions,
+    unreadableRules,
+    rules,
+    projectRoot,
     activeWork,
     contextHash,
     targetNodeId,
@@ -541,9 +569,8 @@ export function compileContextPacket(params: {
     dependsOnNodeIds,
   });
 
-  const allEnabledInvariants = config.invariants.filter((inv) => inv.enabled && !inv.supersededBy);
-  const scopeMatchesFiles = (invPaths: string[], targetFiles: string[]): boolean => {
-    for (const pat of invPaths) {
+  const scopeMatchesFiles = (rulePaths: string[], targetFiles: string[]): boolean => {
+    for (const pat of rulePaths) {
       const normPat = normalizePattern(pat);
       for (const file of targetFiles) {
         const normFile = normalizePattern(file);
@@ -556,144 +583,96 @@ export function compileContextPacket(params: {
     return false;
   };
 
-  let enabledInvariants = allEnabledInvariants;
-  let skippedScopedInvariantsCount = 0;
+  let relevantRules = rules;
   if (targetNodeId) {
-    const scopeFiles: string[] = [];
-    const tNode = nodeById.get(targetNodeId);
-    if (tNode) {
-      scopeFiles.push(...tNode.expectedFiles, ...tNode.matchedFiles.map((f) => f.path));
-    }
-    for (const upId of upstreamIds) {
-      const upNode = nodeById.get(upId);
-      if (upNode) {
-        scopeFiles.push(...upNode.expectedFiles, ...upNode.matchedFiles.map((f) => f.path));
-      }
-    }
-    enabledInvariants = [];
-    for (const inv of allEnabledInvariants) {
-      if (!inv.paths || inv.paths.length === 0) {
-        enabledInvariants.push(inv);
-      } else if (scopeFiles.length > 0 && scopeMatchesFiles(inv.paths, scopeFiles)) {
-        enabledInvariants.push(inv);
-      } else {
-        skippedScopedInvariantsCount += 1;
-      }
-    }
+    const scopeFiles = [targetNodeId, ...upstreamIds].flatMap((id) => {
+      const node = nodeById.get(id);
+      return node ? [...node.expectedFiles, ...node.matchedFiles.map((file) => file.path)] : [];
+    });
+    relevantRules = rules.filter(
+      ({ current }) => current.paths.length === 0 || scopeMatchesFiles(current.paths, scopeFiles),
+    );
   }
-
-  // ADR local settlement: settled decisions belonging to sealed historical
-  // iterations stay in cold archive unless directly relevant or promoted.
-  const activeDecisions = lockedDecisions.filter(
-    (d) =>
-      !d.settled ||
-      d.promoted ||
-      !targetNodeId ||
-      d.nodeId === targetNodeId ||
-      upstreamIds.has(d.nodeId),
-  );
-  const settledHiddenCount = lockedDecisions.filter(
-    (d) =>
-      d.settled &&
-      !d.promoted &&
-      Boolean(targetNodeId) &&
-      d.nodeId !== targetNodeId &&
-      !upstreamIds.has(d.nodeId),
-  ).length;
+  const otherRules = rules.filter((rule) => !relevantRules.includes(rule));
 
   const shortHead = snapshot.git.headSha ? snapshot.git.headSha.slice(0, 7) : "unborn";
   const baseRef = snapshot.git.baseRef || snapshot.blueprint.baseRef || "HEAD";
   const generalNotes = snapshot.review?.generalNotes?.trim() ?? "";
 
-  // Tier 1: Pinned Project Memory with 45% budget guardrail
-  const buildTier1 = (
-    invList: ProjectInvariant[],
-    decList: ContextLockedDecision[],
-    trimmedCount: number,
-  ): string[] => {
-    const lines: string[] = [
+  // Tier 1: what the project is, and its rules
+  const tier1Head = [
+    zh
+      ? `### 项目和规矩（Context-Rev: ${contextHash}）`
+      : `### The Project and Its Rules (Context-Rev: ${contextHash})`,
+    `- **${zh ? "项目" : "Project"}:** ${snapshot.blueprint.title}`,
+    `- **${zh ? "起点和现在" : "Start and Now"}:** \`baseRef=${baseRef.slice(0, 12)}\` | \`HEAD=${shortHead}\` | \`branch=${snapshot.git.branch || "(detached)"}\``,
+  ];
+  if (snapshot.blueprint.goal?.trim()) {
+    tier1Head.push(`- **${zh ? "目标" : "Goal"}:** ${snapshot.blueprint.goal.trim()}`);
+  }
+  if (unreadableRules.length > 0) {
+    tier1Head.push(
       zh
-        ? `### [Tier 1] 项目固定记忆（Context-Rev: ${contextHash}）`
-        : `### [Tier 1] Pinned Project Memory (Context-Rev: ${contextHash})`,
-      `- **${zh ? "项目" : "Project"}:** ${snapshot.blueprint.title}`,
-      `- **${zh ? "基准引用" : "Baseline"}:** \`baseRef=${baseRef.slice(0, 12)}\` | \`HEAD=${shortHead}\` | \`branch=${snapshot.git.branch || "(detached)"}\``,
-    ];
-    if (snapshot.blueprint.goal?.trim()) {
-      lines.push(`- **${zh ? "全局目标" : "Goal"}:** ${snapshot.blueprint.goal.trim()}`);
-    }
-    if (invList.length > 0) {
-      lines.push("", zh ? "**项目不变量 / 红线规则：**" : "**Project Invariants / Hard Rules:**");
-      for (const inv of invList) {
-        const scopeTag =
-          inv.paths && inv.paths.length > 0 ? ` [scope: ${inv.paths.join(", ")}]` : "";
-        lines.push(`- [${inv.category}]${scopeTag} **${inv.title}**: ${inv.rule}`);
-      }
-    }
-    if (skippedScopedInvariantsCount > 0) {
-      lines.push(
-        zh
-          ? `- _（已按路径作用域跳过 ${skippedScopedInvariantsCount} 条与当前模块无关的细则）_`
-          : `- _(${skippedScopedInvariantsCount} path-scoped rule(s) omitted as irrelevant to this module)_`,
-      );
-    }
-    if (decList.length > 0) {
-      lines.push(
-        "",
-        zh ? "**已锁定的老板拍板决策（ADR）：**" : "**Locked Decisions (ADR from review.json):**",
-      );
-      for (const d of decList) {
-        const choice = d.selectedOption ? ` -> **${d.selectedOption}**` : "";
-        const note = d.note?.trim() ? ` (${shortenText(d.note, 80)})` : "";
-        lines.push(
-          `- [${d.nodeId}] \`${d.assumptionId}\` (${d.action})${choice}: ${shortenText(d.statement, 100)}${note}`,
-        );
-      }
-    }
-    if (settledHiddenCount > 0) {
-      lines.push(
-        zh
-          ? `- _（另有 ${settledHiddenCount} 条历史迭代局部拍板已沉降至 \`.planlens/iterations/\`，改到对应老模块时再按需读取）_`
-          : `- _(${settledHiddenCount} settled historical decision(s) archived under \`.planlens/iterations/\`; load on demand when editing legacy modules)_`,
-      );
-    }
-    if (trimmedCount > 0) {
-      lines.push(
-        zh
-          ? `- _（Tier 1 触及 45% 预算上限，已省略 ${trimmedCount} 条低优先级条目；完整清单见 \`.planlens/context.json\`）_`
-          : `- _(Tier 1 hit 45% budget cap; ${trimmedCount} lower-priority item(s) omitted — see \`.planlens/context.json\`)_`,
-      );
-    }
-    if (generalNotes) {
-      lines.push(
-        "",
-        `- **${zh ? "全局评审备注" : "General Notes"}:** ${shortenText(generalNotes, 200)}`,
-      );
-    }
-    return lines;
-  };
+        ? "- ⚠️ **有的规矩读不出来，下面列的不全。改动架构或边界前先向负责人确认。**"
+        : "- ⚠️ **Some rules cannot be read, so the list below is incomplete. Confirm with the owner before changing architecture or boundaries.**",
+    );
+  }
+  if (generalNotes) {
+    tier1Head.push(
+      `- **${zh ? "负责人另外说的" : "The Owner Also Said"}:** ${shortenText(generalNotes, 200)}`,
+    );
+  }
 
   const tier1Budget = Math.floor(config.tokenBudget * 0.45);
-  let keptInvs = [...enabledInvariants];
-  let keptDecs = [...activeDecisions];
-  let tier1TrimmedCount = 0;
-  let tier1Lines = buildTier1(keptInvs, keptDecs, tier1TrimmedCount);
-  let tier1Tokens = estimateTokens(tier1Lines.join("\n"));
-
-  // Always protect at least the first 2 invariants & first 2 active decisions
-  while (tier1Tokens > tier1Budget && (keptDecs.length > 2 || keptInvs.length > 2)) {
-    if (keptDecs.length > 2) {
-      keptDecs = keptDecs.slice(0, keptDecs.length - 1);
-      tier1TrimmedCount += 1;
-    } else if (keptInvs.length > 2) {
-      keptInvs = keptInvs.slice(0, keptInvs.length - 1);
-      tier1TrimmedCount += 1;
-    }
-    tier1Lines = buildTier1(keptInvs, keptDecs, tier1TrimmedCount);
-    tier1Tokens = estimateTokens(tier1Lines.join("\n"));
+  const ruleBudget = Math.max(
+    tier1Budget - estimateTokens(tier1Head.join("\n")),
+    Math.floor(tier1Budget / 2),
+  );
+  // A decision made in another milestone may still matter here, so its title is shown too, and has
+  // some room before the full text of the other rules takes all of it.
+  const otherLines = [...otherRules]
+    .reverse()
+    .sort(ownFirst)
+    .map((rule) => `- ${ruleIndexLine(rule, locale)}`);
+  const room =
+    ruleBudget - Math.min(estimateTokens(otherLines.join("\n")), Math.floor(ruleBudget / 5));
+  const layout = { locale, isForFiles: targetNodeId !== undefined };
+  const allRulesText = renderRules(relevantRules, { ...layout, maxChars: Infinity });
+  const allRulesTokens = estimateTokens(allRulesText);
+  const rulesText =
+    allRulesTokens <= room
+      ? allRulesText
+      : renderRules(relevantRules, {
+          ...layout,
+          maxChars: Math.floor((allRulesText.length * room) / allRulesTokens),
+        });
+  const tier1TrimmedCount = relevantRules.filter(
+    (rule) => !rulesText.includes(ruleLine(rule, locale)),
+  ).length;
+  const tier1Lines = [...tier1Head];
+  if (rulesText) tier1Lines.push("", rulesText);
+  const otherTitles: string[] = [];
+  let titleBudget = ruleBudget - estimateTokens(rulesText);
+  for (const line of otherLines) {
+    titleBudget -= estimateTokens(line);
+    if (titleBudget < 0) break;
+    otherTitles.push(line);
   }
-  const tier1TokenRatio =
-    config.tokenBudget > 0 ? Math.round((tier1Tokens / config.tokenBudget) * 100) : 0;
-
+  const skippedRuleCount = otherRules.length - otherTitles.length;
+  if (otherRules.length > 0) {
+    tier1Lines.push(
+      "",
+      zh
+        ? `另有 ${otherRules.length} 条规矩只管别的文件。要改到这个里程碑以外的文件，先运行 \`rule show --for "<文件>"\` 看全文。`
+        : `${otherRules.length} more rule(s) are about other files. Before you edit files outside this milestone, read them with \`rule show --for "<file>"\`.`,
+      ...otherTitles,
+    );
+    if (otherTitles.length > 0 && skippedRuleCount > 0) {
+      tier1Lines.push(
+        zh ? `（还有 ${skippedRuleCount} 条没列出）` : `(${skippedRuleCount} more not listed)`,
+      );
+    }
+  }
   // Tier 2: Direct Upstream & Active Sibling Context
   const tier2UpstreamNodes = Array.from(upstreamIds)
     .map((id) => nodeById.get(id))
@@ -705,6 +684,7 @@ export function compileContextPacket(params: {
       (item.humanState === "needs_rework" ||
         item.humanState === "blocked_upstream" ||
         item.humanState === "in_progress" ||
+        isFinishedButFailing(item) ||
         item.unfilled),
   );
 
@@ -713,9 +693,7 @@ export function compileContextPacket(params: {
       return [];
     }
     const lines: string[] = [
-      zh
-        ? "### [Tier 2] 直接上游依赖与并行动态"
-        : "### [Tier 2] Direct Upstream & Active Sibling Work",
+      zh ? "### 它依赖的，和同时在做的" : "### What It Builds On, and What Else Is Under Way",
     ];
     for (const n of tier2UpstreamNodes) {
       lines.push(
@@ -738,16 +716,24 @@ export function compileContextPacket(params: {
     if (tier2ActiveSiblings.length > 0) {
       lines.push(
         zh
-          ? "**并行/未收敛节点（避免撞车或误继承默认连线）：**"
-          : "**Active / Unsettled Siblings (avoid collisions or blind edge inheritance):**",
+          ? "**同时在做的（别去改它们的文件，也别当它们已经做好了）：**"
+          : "**Also under way (stay out of their files, and do not take them for finished):**",
       );
       for (const s of tier2ActiveSiblings) {
         const tag = s.unfilled
           ? zh
-            ? "未细化空壳节点"
-            : "unfilled requirement node"
-          : s.humanState;
-        const staleFlag = s.contextOutdated ? (zh ? " [上下文已过期]" : " [outdated context]") : "";
+            ? "还没写清楚要改哪些文件"
+            : "does not say yet which files it changes"
+          : isFinishedButFailing(s)
+            ? zh
+              ? "做好了，但现在没过检查"
+              : "finished, but its check fails now"
+            : s.humanState;
+        const staleFlag = s.contextOutdated
+          ? zh
+            ? "（拿到的是旧规矩）"
+            : " (went out with older rules)"
+          : "";
         lines.push(`- [${s.nodeId}] ${s.title} — ${tag}${staleFlag}`);
       }
     }
@@ -777,17 +763,15 @@ export function compileContextPacket(params: {
     if (foldedIterationCount === 0 && activeTier3Candidates.length === 0) {
       return { lines: [], compacted: 0, omitted: 0 };
     }
-    const lines: string[] = [
-      zh ? "### [Tier 3] 全局里程碑契约摘要" : "### [Tier 3] Global Milestone Contracts",
-    ];
+    const lines: string[] = [zh ? "### 其他里程碑" : "### Other Milestones"];
     for (const iter of deliveredIterations) {
       if (!sealedIterIdsPresent.has(iter.id)) continue;
       const shortSha = iter.commitSha ? `, commit \`${iter.commitSha.slice(0, 7)}\`` : "";
       const summary = iter.summary ? ` — ${shortenText(iter.summary, 60)}` : "";
       lines.push(
         zh
-          ? `- **[${iter.id}] ${iter.label}** (${iter.nodeIds.length} 能力${shortSha})${summary} → 存档 \`.planlens/iterations/${iter.id}.md\``
-          : `- **[${iter.id}] ${iter.label}** (${iter.nodeIds.length} capabilities${shortSha})${summary} → archive \`.planlens/iterations/${iter.id}.md\``,
+          ? `- **[${iter.id}] ${iter.label}** (${iter.nodeIds.length} 个里程碑${shortSha})${summary} → 存档 \`.planlens/iterations/${iter.id}.md\``
+          : `- **[${iter.id}] ${iter.label}** (${iter.nodeIds.length} milestones${shortSha})${summary} → archive \`.planlens/iterations/${iter.id}.md\``,
       );
     }
     const ordered = [...activeTier3Candidates].sort((a, b) => {
@@ -796,7 +780,8 @@ export function compileContextPacket(params: {
         if (node.status === "verified") return 1;
         if (node.humanState === "ready_for_review") return 2;
         if (node.humanState === "needs_rework") return 3;
-        return 4;
+        // There can be many of them, and what is being built says more about a task.
+        return node.humanState === "existing" ? 5 : 4;
       };
       return rank(a) - rank(b);
     });
@@ -820,46 +805,35 @@ export function compileContextPacket(params: {
     if (omitted > 0) {
       lines.push(
         zh
-          ? `- …另有 ${omitted} 个低优先级节点因 token 预算省略（详见 \`.planlens/blueprint.json\`）`
-          : `- …${omitted} lower-priority node(s) omitted due to token budget (see \`.planlens/blueprint.json\`)`,
+          ? `- …另有 ${omitted} 个放不下，见 \`.planlens/blueprint.json\``
+          : `- …${omitted} more did not fit, see \`.planlens/blueprint.json\``,
       );
     }
     return { lines, compacted, omitted };
   };
 
-  // Tier 4: Anti-Hallucination & Pace-Sync Guardrails
-  const tier4Lines: string[] = zh
+  const workLines: string[] = zh
     ? [
-        "### [Tier 4] 防幻觉与步调一致护栏",
-        "1. 严格遵守 Tier 1 中的红线规则与已锁定决策，不得擅自推翻或重新发明同类约定。",
-        "2. 若本次修改触及任意已验收里程碑（accepted contract）的文件范围，必须重跑对应 `verifyCmd` 并在 `.planlens/evidence.json` 记录新证据。",
-        "3. 若当前节点被默认挂接在无关的未细化节点（unfilled）之后，请按真实代码依赖调整 `.planlens/blueprint.json` 的 `edges`。",
-        "4. 完成实现后原地完善当前蓝图节点（不要重复新增同义节点，也不要删除已验收老节点）。",
+        "### 动手时",
+        "1. 照上面的规矩做，不要自己推翻或另立一套。负责人当前的要求和规矩不一致时，按负责人当前的要求做；如果是长期改变，就更新那条规矩。",
+        "2. 改到做好的里程碑或已有的功能时，把它的检查和例子再跑一遍：`verify <编号>`。",
+        "3. 这个里程碑在计划里排在一个不相干的后面时，按代码里真正的依赖改 `.planlens/blueprint.json` 的 `edges`。",
+        "4. 做完以后，在计划里原来那个里程碑上补充内容；不要另加一个意思一样的，也不要删掉做好的。",
       ]
     : [
-        "### [Tier 4] Anti-Hallucination & Pace-Sync Guardrails",
-        "1. Honor all Tier 1 invariants and locked decisions; do not contradict or silently replace them.",
-        "2. If your edits touch files owned by any accepted contract, re-run its `verifyCmd` and refresh `.planlens/evidence.json`.",
-        "3. If this node was default-attached behind an unrelated unfilled node, rewire `.planlens/blueprint.json` edges to match real dependencies.",
-        "4. Update the existing blueprint node in place; never duplicate nodes or remove accepted milestones.",
+        "### While You Work",
+        "1. Follow the rules above; do not overrule them or invent your own. If the owner now asks for something else, do that, and update the rule when the change is meant to last.",
+        "2. When you change files of finished work, or of what the project already has, run its check and its examples again: `verify <id>`.",
+        "3. If the plan puts this milestone behind one it has nothing to do with, change `edges` in `.planlens/blueprint.json` to what the code really depends on.",
+        "4. When you are done, complete this milestone in the plan. Do not add another one that means the same, and do not remove finished ones.",
       ];
 
   const budgetTokens = config.tokenBudget;
-  const assemble = (tier2: string[], tier3: string[]): { markdown: string; sections: string[] } => {
-    const blocks: string[] = [tier1Lines.join("\n")];
-    const sections = ["tier1_pinned"];
-    if (tier2.length > 0) {
-      blocks.push(tier2.join("\n"));
-      sections.push("tier2_upstream_active");
-    }
-    if (tier3.length > 0) {
-      blocks.push(tier3.join("\n"));
-      sections.push("tier3_global_map");
-    }
-    blocks.push(tier4Lines.join("\n"));
-    sections.push("tier4_guardrails");
-    return { markdown: blocks.join("\n\n"), sections };
-  };
+  const assemble = (tier2: string[], tier3: string[]): string =>
+    [tier1Lines, tier2, tier3, workLines]
+      .filter((lines) => lines.length > 0)
+      .map((lines) => lines.join("\n"))
+      .join("\n\n");
 
   let truncated = false;
   let compactedNodeCount = 0;
@@ -867,30 +841,30 @@ export function compileContextPacket(params: {
 
   let tier2 = buildTier2Lines(true);
   let t3 = buildTier3Lines("full", tier3Candidates.length);
-  let result = assemble(tier2, t3.lines);
-  let tokens = estimateTokens(result.markdown);
+  let markdown = assemble(tier2, t3.lines);
+  let tokens = estimateTokens(markdown);
 
   if (tokens > budgetTokens) {
     truncated = true;
     t3 = buildTier3Lines("compact", tier3Candidates.length);
     compactedNodeCount = t3.compacted;
     omittedNodeCount = t3.omitted;
-    result = assemble(tier2, t3.lines);
-    tokens = estimateTokens(result.markdown);
+    markdown = assemble(tier2, t3.lines);
+    tokens = estimateTokens(markdown);
   }
 
   if (tokens > budgetTokens) {
     t3 = buildTier3Lines("minimal", Math.min(tier3Candidates.length, 6));
     compactedNodeCount = t3.compacted;
     omittedNodeCount = t3.omitted;
-    result = assemble(tier2, t3.lines);
-    tokens = estimateTokens(result.markdown);
+    markdown = assemble(tier2, t3.lines);
+    tokens = estimateTokens(markdown);
   }
 
   if (tokens > budgetTokens) {
     tier2 = buildTier2Lines(false);
-    result = assemble(tier2, t3.lines);
-    tokens = estimateTokens(result.markdown);
+    markdown = assemble(tier2, t3.lines);
+    tokens = estimateTokens(markdown);
   }
 
   let limit = Math.min(tier3Candidates.length, 5);
@@ -899,23 +873,21 @@ export function compileContextPacket(params: {
     t3 = buildTier3Lines("minimal", limit);
     compactedNodeCount = t3.compacted;
     omittedNodeCount = t3.omitted;
-    result = assemble(tier2, t3.lines);
-    tokens = estimateTokens(result.markdown);
+    markdown = assemble(tier2, t3.lines);
+    tokens = estimateTokens(markdown);
   }
 
+  // On top of the budget, see `explainCommands`.
+  const howToRun = explainCommands(markdown, projectRoot, locale);
   return {
-    markdown: result.markdown,
-    estimatedTokens: tokens,
+    markdown: `${markdown}\n\n${howToRun}`,
+    estimatedTokens: tokens + estimateTokens(howToRun),
     budgetTokens,
     truncated,
     compactedNodeCount,
     omittedNodeCount,
-    includedSections: result.sections,
-    tier1Tokens,
-    tier1TokenRatio,
     ...(tier1TrimmedCount > 0 ? { tier1TrimmedCount } : {}),
-    ...(skippedScopedInvariantsCount > 0 ? { skippedScopedInvariantsCount } : {}),
-    ...(settledHiddenCount > 0 ? { settledDecisionCount: settledHiddenCount } : {}),
+    ...(skippedRuleCount > 0 ? { skippedRuleCount } : {}),
     ...(foldedIterationCount > 0 ? { foldedIterationCount } : {}),
   };
 }
@@ -940,8 +912,62 @@ function findLatestRequestByNode(requests: ContextRequestLike[]): Map<string, Co
   return map;
 }
 
+/** Files that hold rules and cannot be read. Work sent out now would silently miss those rules. */
+export function listUnreadableRules(cwd: string, config: ProjectContextConfig): string[] {
+  const { readError } = readJournal(cwd);
+  return [
+    ...(config.loadError ? [`.planlens/context.json: ${config.loadError}`] : []),
+    ...(readError ? [readError] : []),
+  ];
+}
+
+/** `about` is the milestones it is about, and names them where there is no other `detail`. */
+type Report = (
+  kind: FindingKind,
+  severity: ContextSyncIssue["severity"],
+  found: { about?: Array<{ id: string; title: string }>; detail?: string },
+) => void;
+
+/** Checks on the memory files themselves: silent damage here is how projects forget. */
+function auditMemoryFiles(
+  cwd: string,
+  config: ProjectContextConfig,
+  iterations: BlueprintIteration[],
+  rules: Rule[],
+  { report, zh }: { report: Report; zh: boolean },
+): void {
+  const list = (names: string[]) => names.join(zh ? "、" : ", ");
+  if (config.loadError) {
+    report("config_unreadable", "high", { detail: `.planlens/context.json: ${config.loadError}` });
+  }
+  const { readError, badLineCount } = readJournal(cwd);
+  if (readError || badLineCount > 0) {
+    const lines = zh ? `${badLineCount} 行坏了，已跳过` : `${badLineCount} damaged line(s) skipped`;
+    // Rules live in the journal: when none of it can be read, they are all missing.
+    report("journal_unreadable", readError ? "high" : "medium", { detail: readError ?? lines });
+  }
+  const disputed = rules.filter((rule) => listConflicts(rule).length > 0);
+  if (disputed.length > 0) {
+    const versionsOf = (rule: Rule) => listConflicts(rule).map(({ text }) => text);
+    const detail = disputed.map((rule) => `${rule.label} (${versionsOf(rule).join(" / ")})`);
+    report("rule_conflict", "medium", { detail: list(detail) });
+  }
+  const unarchived = iterations.filter(({ id }) => !existsSync(getIterationArchivePath(cwd, id)));
+  if (unarchived.length > 0) {
+    report("archive_missing", "low", { detail: list(unarchived.map(({ label }) => label)) });
+  }
+  const stateDir = path.join(cwd, ".planlens");
+  const backups = existsSync(stateDir)
+    ? readdirSync(stateDir).filter((name) => name.includes(".corrupt-"))
+    : [];
+  if (backups.length > 0) {
+    report("state_backup", "low", { detail: list(backups.map((name) => `.planlens/${name}`)) });
+  }
+}
+
 export function buildProjectContextSnapshot(params: {
-  cwd?: string;
+  /** Undefined only for the demo, which has no project folder. Without it no recorded rule is read. */
+  cwd: string | undefined;
   snapshot: WorkbenchSnapshot;
   config: ProjectContextConfig;
   requests?: ContextRequestLike[];
@@ -953,15 +979,19 @@ export function buildProjectContextSnapshot(params: {
   const { cwd, snapshot, config, targetNodeId, dependsOnNodeIds } = params;
   const requests = params.requests ?? [];
 
-  const deliveredIterIds = new Set((snapshot.blueprint.iterations ?? []).map((it) => it.id));
-  const promotedDecisionIds = new Set(
-    config.invariants
-      .filter((inv) => inv.enabled && !inv.supersededBy && inv.promotedFromDecisionId)
-      .map((inv) => inv.promotedFromDecisionId!),
-  );
+  const unreadableRules = cwd ? listUnreadableRules(cwd, config) : [];
+  const events = cwd ? readJournal(cwd).events : [];
+  const allRules = deriveRules({
+    events,
+    ownEvents: cwd ? ownRecords(cwd, events) : undefined,
+    invariants: config.invariants,
+    blueprint: snapshot.blueprint,
+    review: snapshot.review,
+    locale: zh ? "zh" : "en",
+  });
+  const rules = allRules.filter(isInForce);
   const lockedDecisions: ContextLockedDecision[] = [];
   for (const node of snapshot.nodes) {
-    const settled = Boolean(node.iterationId && deliveredIterIds.has(node.iterationId));
     for (const a of node.assumptionStates) {
       if (!a.decision) continue;
       lockedDecisions.push({
@@ -972,21 +1002,17 @@ export function buildProjectContextSnapshot(params: {
         action: a.decision.action,
         ...(a.decision.selectedOption ? { selectedOption: a.decision.selectedOption } : {}),
         ...(a.decision.note ? { note: a.decision.note } : {}),
+        ...(a.decision.decidedAt ? { decidedAt: a.decision.decidedAt } : {}),
         ...(node.iterationId ? { iterationId: node.iterationId } : {}),
-        ...(settled ? { settled: true } : {}),
-        ...(promotedDecisionIds.has(a.id) ? { promoted: true } : {}),
       });
     }
   }
 
   const acceptedContracts: ContextNodeContract[] = [];
   for (const node of snapshot.nodes) {
-    if (node.humanState === "human_accepted" || node.status === "verified") {
-      const fresh =
-        !node.evidenceStale &&
-        !node.signoffStale &&
-        node.findings.length === 0 &&
-        node.status !== "drift_or_failed";
+    if (isFinished(node) || node.status === "verified") {
+      // A delivered milestone can count as verified without a result.
+      const fresh = node.status === "verified" && node.latestEvidence !== null;
       acceptedContracts.push({
         nodeId: node.id,
         title: node.title,
@@ -1003,8 +1029,7 @@ export function buildProjectContextSnapshot(params: {
   const contextHash = computeContextHash({
     goal: snapshot.blueprint.goal,
     baseRef: snapshot.git.baseRef || snapshot.blueprint.baseRef,
-    invariants: config.invariants,
-    lockedDecisions,
+    rules,
     acceptedContracts,
     generalNotes: snapshot.review?.generalNotes,
   });
@@ -1012,7 +1037,7 @@ export function buildProjectContextSnapshot(params: {
   const latestReqByNode = findLatestRequestByNode(requests);
   const activeWork: ContextActiveWorkItem[] = [];
   for (const node of snapshot.nodes) {
-    if (node.humanState === "human_accepted") continue;
+    if (isFinished(node) && !isFinishedButFailing(node)) continue;
     const unfilled =
       node.expectedFiles.length === 0 &&
       node.matchedFiles.length === 0 &&
@@ -1040,7 +1065,9 @@ export function buildProjectContextSnapshot(params: {
   const compiledPacket = compileContextPacket({
     snapshot,
     config,
-    lockedDecisions,
+    unreadableRules,
+    rules,
+    projectRoot: cwd ?? ".",
     acceptedContracts,
     activeWork,
     contextHash,
@@ -1049,240 +1076,90 @@ export function buildProjectContextSnapshot(params: {
     locale: zh ? "zh" : "en",
   });
 
-  // Deterministic consistency & anti-drift audit
+  const locale = zh ? "zh" : "en";
   const issues: ContextSyncIssue[] = [];
-  let score = 100;
-
-  const staleAccepted = acceptedContracts.filter((c) => !c.fresh);
-  if (staleAccepted.length > 0) {
-    score -= 20;
+  const list = (names: string[]) => names.join(zh ? "、" : ", ");
+  const report: Report = (kind, severity, { about = [], detail }) => {
+    const named = detail ?? list(about.map(({ id, title }) => `${title} (${id})`));
+    const { title, help } = describeFinding(kind, locale, { count: about.length, detail: named });
     issues.push({
-      id: "issue-stale-accepted",
-      category: "stale_accepted",
-      severity: "high",
-      title: zh
-        ? `${staleAccepted.length} 个已验收里程碑的证据已过期或出现告警`
-        : `${staleAccepted.length} accepted milestone(s) have stale evidence or warnings`,
-      detail: staleAccepted.map((c) => `${c.title} (${c.nodeId})`).join("、"),
-      nodeIds: staleAccepted.map((c) => c.nodeId),
-      remediation: zh
-        ? "请先重跑对应节点的 verifyCmd 或处理诚实告警，确保老基线重新绿灯。"
-        : "Re-run verifyCmd on affected accepted nodes or clear warnings before adding new work.",
+      ...{ id: `issue-${kind}`, category: kind, severity, title, remediation: help },
+      ...{ detail: named, nodeIds: about.map(({ id }) => id) },
     });
+  };
+  const { nodes, blueprint, codeGap, scopeDriftFiles } = snapshot;
+  if (cwd) auditMemoryFiles(cwd, config, blueprint.iterations ?? [], allRules, { report, zh });
+
+  const failing = nodes.filter(isFinishedButFailing);
+  if (failing.length > 0) report("finished_failing", "high", { about: failing });
+
+  if (codeGap) {
+    const { reason, files } = codeGap;
+    report("code_unreadable", reason ? "high" : "low", { detail: reason ?? list(files) });
   }
 
-  const outdatedItems = activeWork.filter((item) => item.contextOutdated);
-  if (outdatedItems.length > 0) {
-    score -= 15;
-    issues.push({
-      id: "issue-outdated-dispatch",
-      category: "outdated_dispatch",
-      severity: "high",
-      title: zh
-        ? `${outdatedItems.length} 个执行中任务持有旧版上下文基线`
-        : `${outdatedItems.length} active dispatch(es) use an outdated context revision`,
-      detail: outdatedItems
-        .map((item) => `${item.title} (${item.contextHash ?? "?"} → ${contextHash})`)
-        .join("、"),
-      nodeIds: outdatedItems.map((item) => item.nodeId),
-      remediation: zh
-        ? "项目规则或决策已变更，建议同步 context-pack 并重新派发最新上下文。"
-        : "Sync context-pack and re-dispatch so active agents see the latest context revision.",
-    });
-  }
-
-  const reworkNodes = snapshot.nodes.filter(
-    (n) => n.humanState === "needs_rework" || n.humanState === "blocked_upstream",
+  // An outdated result that will be replaced by itself is nothing to act on.
+  const staleAccepted = nodes.filter(
+    (node) =>
+      isFinished(node) &&
+      !isFinishedButFailing(node) &&
+      node.evidenceStale &&
+      !node.needsAutoReverify &&
+      node.checks?.level !== "elsewhere",
   );
-  if (reworkNodes.length > 0) {
-    score -= 15;
-    issues.push({
-      id: "issue-rework-active",
-      category: "rework_active",
-      severity: "high",
-      title: zh
-        ? `${reworkNodes.length} 个节点处于返工/阻塞状态`
-        : `${reworkNodes.length} node(s) require rework or are blocked upstream`,
-      detail: reworkNodes.map((n) => `${n.title} (${n.id})`).join("、"),
-      nodeIds: reworkNodes.map((n) => n.id),
-      remediation: zh
-        ? "避免在未收敛的上游基础上继续叠新需求，建议先完成返工并验真。"
-        : "Resolve active rework nodes before stacking more dependent requirements.",
-    });
-  }
+  if (staleAccepted.length > 0) report("stale_accepted", "high", { about: staleAccepted });
 
-  const unfilledNodes = activeWork.filter((item) => item.unfilled && item.nodeId !== targetNodeId);
-  if (unfilledNodes.length > 0) {
-    score -= 10;
-    issues.push({
-      id: "issue-unfilled-node",
-      category: "unfilled_node",
-      severity: "medium",
-      title: zh
-        ? `${unfilledNodes.length} 个待细化需求节点尚未补齐边界`
-        : `${unfilledNodes.length} unfilled requirement node(s) lack file boundaries`,
-      detail: unfilledNodes.map((item) => `${item.title} (${item.nodeId})`).join("、"),
-      nodeIds: unfilledNodes.map((item) => item.nodeId),
-      remediation: zh
-        ? "细化预期文件与验证命令，并确认新需求没有误挂接在这些空壳节点后面。"
-        : "Populate expectedFiles and verifyCmd, and verify new nodes do not blindly depend on unfilled nodes.",
-    });
-  }
+  const asNodes = (items: ContextActiveWorkItem[]) =>
+    items.map(({ nodeId, title }) => ({ id: nodeId, title }));
+  const outdated = asNodes(activeWork.filter((item) => item.contextOutdated));
+  if (outdated.length > 0) report("outdated_dispatch", "high", { about: outdated });
 
-  // Exact file pattern overlap across distinct nodes
-  const patternOwners = new Map<string, string[]>();
-  for (const node of snapshot.nodes) {
-    const uniquePatterns = new Set(node.expectedFiles.map(normalizePattern).filter(Boolean));
-    for (const pat of uniquePatterns) {
-      const owners = patternOwners.get(pat);
-      if (owners) owners.push(node.id);
-      else patternOwners.set(pat, [node.id]);
+  const sentBack = nodes.filter(
+    ({ humanState }) => humanState === "needs_rework" || humanState === "blocked_upstream",
+  );
+  if (sentBack.length > 0) report("rework_active", "high", { about: sentBack });
+
+  const unfilled = asNodes(
+    activeWork.filter((item) => item.unfilled && item.nodeId !== targetNodeId),
+  );
+  if (unfilled.length > 0) report("unfilled_node", "medium", { about: unfilled });
+
+  const ownersOf = new Map<string, ReconciledNode[]>();
+  for (const node of nodes) {
+    for (const pattern of new Set(node.expectedFiles.map(normalizePattern).filter(Boolean))) {
+      ownersOf.set(pattern, [...(ownersOf.get(pattern) ?? []), node]);
     }
   }
-  const overlappingEntries = Array.from(patternOwners.entries()).filter(
-    ([, owners]) => owners.length >= 2,
+  const shared = [...ownersOf].filter(([, owners]) => owners.length > 1);
+  if (shared.length > 0) {
+    const named = shared
+      .slice(0, 4)
+      .map(([pattern, owners]) => `${pattern} (${list(owners.map(({ title }) => title))})`);
+    const about = nodes.filter((node) => shared.some(([, owners]) => owners.includes(node)));
+    report("file_overlap", "medium", { about, detail: named.join(zh ? "；" : "; ") });
+  }
+
+  if (scopeDriftFiles.length > 0) {
+    const names = scopeDriftFiles.slice(0, 5).map((file) => file.path);
+    report("scope_drift", "medium", { detail: list(names) });
+  }
+
+  const unchecked = nodes.filter(
+    (node) =>
+      node.humanState !== "existing" &&
+      (node.humanState === "human_accepted" ||
+        node.matchedFiles.length > 0 ||
+        node.latestEvidence !== null) &&
+      !node.verifyCmd?.trim(),
   );
-  if (overlappingEntries.length > 0) {
-    score -= 8;
-    const overlapNodeIds = Array.from(new Set(overlappingEntries.flatMap(([, owners]) => owners)));
-    issues.push({
-      id: "issue-file-overlap",
-      category: "file_overlap",
-      severity: "medium",
-      title: zh
-        ? `检测到 ${overlappingEntries.length} 处节点预期文件重叠`
-        : `${overlappingEntries.length} expected file pattern(s) overlap across nodes`,
-      detail: overlappingEntries
-        .slice(0, 4)
-        .map(([pat, owners]) => `${pat} (${owners.join(", ")})`)
-        .join("；"),
-      nodeIds: overlapNodeIds,
-      remediation: zh
-        ? "共享文件改动需明确归属并重跑关联节点验证，防止多需求互相覆盖步调。"
-        : "Re-verify all nodes sharing overlapping files whenever those files change.",
-    });
-  }
+  if (unchecked.length > 0) report("missing_verify", "low", { about: unchecked });
+  if (compiledPacket.tier1TrimmedCount) report("tier1_trimmed", "low", {});
+  if (compiledPacket.truncated) report("budget_compacted", "low", {});
 
-  if (snapshot.scopeDriftFiles.length > 0) {
-    score -= 10;
-    issues.push({
-      id: "issue-scope-drift",
-      category: "scope_drift",
-      severity: "medium",
-      title: zh
-        ? `存在 ${snapshot.scopeDriftFiles.length} 个超出蓝图范围的改动文件`
-        : `${snapshot.scopeDriftFiles.length} file(s) changed outside blueprint scope`,
-      detail: snapshot.scopeDriftFiles
-        .slice(0, 5)
-        .map((f) => f.path)
-        .join("、"),
-      nodeIds: [],
-      remediation: zh
-        ? "将计划外文件归属到对应节点或回滚，避免隐性修改脱离蓝图视野。"
-        : "Assign unplanned changes to an owning node or revert them so the blueprint stays accurate.",
-    });
-  }
-
-  const missingVerifyNodes = snapshot.nodes.filter(
-    (n) =>
-      (n.humanState === "human_accepted" ||
-        n.matchedFiles.length > 0 ||
-        n.latestEvidence !== null) &&
-      !n.verifyCmd?.trim(),
-  );
-  if (missingVerifyNodes.length > 0) {
-    score -= 5;
-    issues.push({
-      id: "issue-missing-verify",
-      category: "missing_verify",
-      severity: "low",
-      title: zh
-        ? `${missingVerifyNodes.length} 个已实现节点缺少 verifyCmd`
-        : `${missingVerifyNodes.length} implemented node(s) have no verifyCmd`,
-      detail: missingVerifyNodes.map((n) => `${n.title} (${n.id})`).join("、"),
-      nodeIds: missingVerifyNodes.map((n) => n.id),
-      remediation: zh
-        ? "补充可自动执行的 verifyCmd，便于后续需求回归检验。"
-        : "Declare a verifyCmd so future iterations can verify zero regressions objectively.",
-    });
-  }
-
-  const enabledInvariantCount = config.invariants.filter((i) => i.enabled).length;
-  if (enabledInvariantCount === 0) {
-    score -= 5;
-    issues.push({
-      id: "issue-no-invariants",
-      category: "no_invariants",
-      severity: "low",
-      title: zh ? "尚未配置项目红线 / 不变量规则" : "No project invariants configured yet",
-      detail: zh
-        ? "添加架构、安全或 UI 约定后，每次派发都会自动置顶注入给 AI。"
-        : "Add architecture, UI, or quality invariants so every dispatch pins them in Tier 1.",
-      nodeIds: [],
-      remediation: zh
-        ? "在“规则与基线”页签添加 2–5 条核心约定并保存。"
-        : "Add 2–5 core rules in the Rules & Baselines tab and save.",
-    });
-  }
-
-  if (compiledPacket.truncated) {
-    score -= 4;
-    issues.push({
-      id: "issue-budget-compacted",
-      category: "budget_compacted",
-      severity: "low",
-      title: zh
-        ? "上下文包已触发分层预算压缩"
-        : "Context packet triggered tiered budget compaction",
-      detail: zh
-        ? `已压缩 ${compiledPacket.compactedNodeCount} 个节点、省略 ${compiledPacket.omittedNodeCount} 个低优先级节点，Tier 1 红线与决策完整保留。`
-        : `Compacted ${compiledPacket.compactedNodeCount} node(s) and omitted ${compiledPacket.omittedNodeCount} lower-priority node(s); Tier 1 pinned memory kept intact.`,
-      nodeIds: [],
-      remediation: zh
-        ? "如需更详细的全局节点摘要，可在规则页上调 Token 预算。"
-        : "Increase the token budget in Rules & Baselines if you want fuller Tier 3 summaries.",
-    });
-  }
-
-  const enabledInvariantList = config.invariants.filter((i) => i.enabled && !i.supersededBy);
-  const globalInvariantCount = enabledInvariantList.filter(
-    (i) => !i.paths || i.paths.length === 0,
-  ).length;
-  const scopedInvariantCount = enabledInvariantList.length - globalInvariantCount;
-  const activeDecisionCount = lockedDecisions.filter((d) => !d.settled || d.promoted).length;
-  const settledDecisionCount = lockedDecisions.filter((d) => d.settled && !d.promoted).length;
-  if (
-    globalInvariantCount > 8 ||
-    ((compiledPacket.tier1TokenRatio ?? 0) > 45 &&
-      (globalInvariantCount > 2 || activeDecisionCount > 4))
-  ) {
-    score -= 5;
-    issues.push({
-      id: "issue-tier1-bloat",
-      category: "tier1_bloat",
-      severity: "low",
-      title: zh
-        ? `固定记忆（Tier 1）偏臃肿（${globalInvariantCount} 条全局红线，占比 ${compiledPacket.tier1TokenRatio ?? 0}%）`
-        : `Pinned memory (Tier 1) is bloated (${globalInvariantCount} global rules, ${compiledPacket.tier1TokenRatio ?? 0}% of budget)`,
-      detail: zh
-        ? "过多的常驻红线会挤占当前上游依赖（Tier 2）的注意力预算。"
-        : "Too many always-on rules compete with active upstream context (Tier 2).",
-      nodeIds: [],
-      remediation: zh
-        ? "建议为局部规范补充 paths 路径作用域，或合并/停用过时红线。"
-        : "Add path globs (`paths`) to module-specific rules or merge/disable obsolete invariants.",
-    });
-  }
-
-  const clampedScore = Math.max(0, Math.min(100, score));
-  const highCount = issues.filter((i) => i.severity === "high").length;
-  const mediumCount = issues.filter((i) => i.severity === "medium").length;
-  const status: ContextHealthReport["status"] =
-    highCount > 0 || clampedScore < 60
-      ? "drifted"
-      : clampedScore >= 85 && issues.length <= 1 && mediumCount === 0
-        ? "synced"
-        : "attention";
+  const rank = { high: 0, medium: 1, low: 2 };
+  issues.sort((a, b) => rank[a.severity] - rank[b.severity]);
+  const status =
+    issues[0]?.severity === "high" ? "drifted" : issues.length > 0 ? "attention" : "synced";
 
   const contextPackPath = ".planlens/context-pack.md";
   let contextPackSynced = false;
@@ -1291,7 +1168,8 @@ export function buildProjectContextSnapshot(params: {
     if (existsSync(absPackPath)) {
       try {
         const diskPack = readFileSync(absPackPath, "utf8");
-        contextPackSynced = diskPack.includes(`Context-Rev: ${contextHash}`);
+        contextPackSynced =
+          diskPack.includes(`Context-Rev: ${contextHash}`) && diskPack.includes(PACK_FORMAT_MARK);
       } catch {
         contextPackSynced = false;
       }
@@ -1300,6 +1178,7 @@ export function buildProjectContextSnapshot(params: {
 
   return {
     config,
+    unreadableRules,
     contextHash,
     contextPackPath,
     contextPackSynced,
@@ -1308,23 +1187,12 @@ export function buildProjectContextSnapshot(params: {
     acceptedContracts,
     activeWork,
     health: {
-      score: clampedScore,
       status,
       issues,
       metrics: {
-        invariantCount: config.invariants.length,
-        enabledInvariantCount,
+        ruleCount: rules.length,
         lockedDecisionCount: lockedDecisions.length,
         acceptedContractCount: acceptedContracts.length,
-        staleAcceptedCount: staleAccepted.length,
-        activeWorkCount: activeWork.length,
-        unfilledNodeCount: unfilledNodes.length,
-        outdatedDispatchCount: outdatedItems.length,
-        fileOverlapCount: overlappingEntries.length,
-        scopeDriftCount: snapshot.scopeDriftFiles.length,
-        globalInvariantCount,
-        scopedInvariantCount,
-        settledDecisionCount,
       },
     },
     compiledPacket,
@@ -1332,8 +1200,17 @@ export function buildProjectContextSnapshot(params: {
 }
 
 export function syncContextPackToDisk(cwd: string, contextSnapshot: ProjectContextSnapshot): void {
+  if (contextSnapshot.unreadableRules.length > 0) {
+    // The pack on disk may be the last readable copy of the project's rules.
+    throw new Error(
+      `Some rules cannot be read; kept the existing context pack (${contextSnapshot.unreadableRules.join("; ")})`,
+    );
+  }
   atomicWriteText(
     getContextPackPath(cwd),
-    `${contextSnapshot.compiledPacket.markdown.trimEnd()}\n`,
+    maskKnownSecrets(
+      cwd,
+      `${contextSnapshot.compiledPacket.markdown.trimEnd()}\n\n${PACK_FORMAT_MARK}\n`,
+    ),
   );
 }

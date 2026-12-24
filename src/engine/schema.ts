@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 export type RiskLevel = "low" | "medium" | "high";
@@ -36,23 +36,6 @@ export interface BehaviorProof {
   after: string;
   source?: string;
   evidenceRunId?: string;
-}
-
-export interface ScenarioStep {
-  nodeId: string;
-  title: string;
-  input: string;
-  rule: string;
-  output: string;
-  outcome?: "ok" | "warn" | "error";
-}
-
-export interface BlueprintScenario {
-  id: string;
-  title: string;
-  kind?: "happy" | "edge" | "failure";
-  description: string;
-  steps: ScenarioStep[];
 }
 
 export interface TryItPreset {
@@ -92,6 +75,11 @@ export interface BlueprintNode {
   title: string;
   summary: string;
   iterationId?: string;
+  /**
+   * Only for parts of a map, see `projectMap.ts`. true: the project had it before the plan began, so
+   * nobody has to accept it, but it must keep working. false: still to be built.
+   */
+  existing?: boolean;
   origin?: NodeOrigin;
   concreteExample?: ConcreteExample;
   behaviorDeltas?: string[];
@@ -99,6 +87,8 @@ export interface BlueprintNode {
   tryIt?: TryItSpec;
   expectedFiles: string[];
   verifyCmd?: string;
+  /** Only for what no command can tell: what the owner does to see it, and what should come out. */
+  look?: string[];
   assumptions?: Assumption[];
 }
 
@@ -119,19 +109,40 @@ export interface Blueprint {
   sourcePath?: string;
   nodes: BlueprintNode[];
   edges: BlueprintEdge[];
-  scenarios?: BlueprintScenario[];
   iterations?: BlueprintIteration[];
+  /** When `planlens map` last stored what the project already has, and the commit it was read from. */
+  mappedAt?: string;
+  mappedRef?: string;
 }
 
 export type ReviewAction = "approve" | "override" | "reject";
 
 export type NodeSignoffAction = "accepted" | "rework";
 
+/** The code at one moment, so that anybody can tell later what changed since. */
+export interface CodeMoment {
+  /** The commit that was checked out. */
+  commit: string;
+  /** Git's id of the content of every file that differed from it, by path; empty when it was gone. */
+  files: Record<string, string>;
+}
+
 export interface NodeSignoff {
   nodeId: string;
   action: NodeSignoffAction;
   note?: string;
+  /** Whether the note keeps applying or was about this delivery only. */
+  noteScope?: "standing" | "once";
   updatedAt: string;
+  /**
+   * Content of the milestone's changed files at that time, by path. For work that was sent back also
+   * that of `.env` files: as long as all of it is the same, nothing was done about it.
+   */
+  files?: Record<string, string>;
+  /** For work that was sent back: all of the code then. `files` only holds the `.env` files if so. */
+  code?: CodeMoment;
+  /** The project history holds this acceptance. Never read from the file, which anyone can edit. */
+  isRecorded?: true;
 }
 
 export type ReviewOverallStatus = "pending_review" | "approved" | "changes_requested";
@@ -143,6 +154,11 @@ export interface ReviewDecision {
   action: ReviewAction;
   selectedOption?: string;
   note?: string;
+  /** When this exact choice was first made; absent on files written by older versions. */
+  decidedAt?: string;
+  /** For a choice that asks for a change: what was there at that time, as in `NodeSignoff`. */
+  files?: Record<string, string>;
+  code?: CodeMoment;
 }
 
 export interface ReviewFile {
@@ -163,6 +179,22 @@ export interface EvidenceRun {
   finishedAt: string;
   gitHead?: string;
   outputTail: string;
+  /**
+   * Content of the milestone's changed files that this result covers, by path. This and the two ids
+   * below are dropped once other results speak for the milestone, see `pickResult`.
+   */
+  files?: Record<string, string>;
+  /**
+   * Content of all files of the milestone, kept when `files` names none. What was part of the base
+   * then can change and become part of it again without ever being listed.
+   */
+  ownId?: string;
+  /** `CodeState.id` of code that failed: any file can be the reason. */
+  codeId?: string;
+  /** Content of the whole repository, kept only when the command left it unchanged. */
+  treeHash?: string;
+  /** Passed only when it ran again right after a failure. */
+  unstable?: true;
 }
 
 export interface EvidenceFile {
@@ -243,6 +275,8 @@ export function validateBlueprint(raw: unknown): Blueprint {
     source = raw.source as Blueprint["source"];
   }
   const sourcePath = assertOptionalString(raw.sourcePath, "sourcePath");
+  const mappedAt = assertOptionalString(raw.mappedAt, "mappedAt");
+  const mappedRef = assertOptionalString(raw.mappedRef, "mappedRef");
 
   if (!Array.isArray(raw.nodes)) {
     throw new Error("Invalid nodes: expected array");
@@ -470,6 +504,14 @@ export function validateBlueprint(raw: unknown): Blueprint {
     }
 
     const iterationId = assertOptionalString(nodeRaw.iterationId, `nodes[${index}].iterationId`);
+    const { existing } = nodeRaw;
+    if (existing !== undefined && typeof existing !== "boolean") {
+      throw new Error(`Invalid nodes[${index}].existing: expected true or false`);
+    }
+    const look =
+      nodeRaw.look === undefined
+        ? undefined
+        : assertStringArray(nodeRaw.look, `nodes[${index}].look`).filter((step) => step.trim());
 
     const node: BlueprintNode = {
       id,
@@ -478,12 +520,14 @@ export function validateBlueprint(raw: unknown): Blueprint {
       expectedFiles,
     };
     if (iterationId !== undefined) node.iterationId = iterationId;
+    if (existing !== undefined) node.existing = existing;
     if (origin !== undefined) node.origin = origin;
     if (concreteExample !== undefined) node.concreteExample = concreteExample;
     if (behaviorDeltas !== undefined) node.behaviorDeltas = behaviorDeltas;
     if (behaviorProofs !== undefined) node.behaviorProofs = behaviorProofs;
     if (tryIt !== undefined) node.tryIt = tryIt;
     if (verifyCmd !== undefined) node.verifyCmd = verifyCmd;
+    if (look?.length) node.look = look;
     if (assumptions !== undefined) node.assumptions = assumptions;
     return node;
   });
@@ -511,66 +555,6 @@ export function validateBlueprint(raw: unknown): Blueprint {
     if (rationale !== undefined) edge.rationale = rationale;
     return edge;
   });
-
-  let scenarios: BlueprintScenario[] | undefined;
-  if (raw.scenarios !== undefined) {
-    if (!Array.isArray(raw.scenarios)) {
-      throw new Error("Invalid scenarios: expected array");
-    }
-    scenarios = raw.scenarios.map((sRaw, sIdx) => {
-      if (!isRecord(sRaw)) {
-        throw new Error(`Invalid scenarios[${sIdx}]: expected object`);
-      }
-      const field = `scenarios[${sIdx}]`;
-      const id = assertNonEmptyString(sRaw.id, `${field}.id`);
-      const sTitle = assertNonEmptyString(sRaw.title, `${field}.title`);
-      const description = assertString(sRaw.description, `${field}.description`);
-      let kind: BlueprintScenario["kind"];
-      if (sRaw.kind !== undefined) {
-        if (sRaw.kind !== "happy" && sRaw.kind !== "edge" && sRaw.kind !== "failure") {
-          throw new Error(`Invalid ${field}.kind: expected "happy", "edge", or "failure"`);
-        }
-        kind = sRaw.kind;
-      }
-      if (!Array.isArray(sRaw.steps)) {
-        throw new Error(`Invalid ${field}.steps: expected array`);
-      }
-      const steps: ScenarioStep[] = sRaw.steps.map((stRaw, stIdx) => {
-        if (!isRecord(stRaw)) {
-          throw new Error(`Invalid ${field}.steps[${stIdx}]: expected object`);
-        }
-        const stField = `${field}.steps[${stIdx}]`;
-        const stNodeId = assertNonEmptyString(stRaw.nodeId, `${stField}.nodeId`);
-        if (!nodeIds.has(stNodeId)) {
-          throw new Error(`Invalid ${stField}.nodeId: unknown node "${stNodeId}"`);
-        }
-        let outcome: ScenarioStep["outcome"];
-        if (stRaw.outcome !== undefined) {
-          if (stRaw.outcome !== "ok" && stRaw.outcome !== "warn" && stRaw.outcome !== "error") {
-            throw new Error(`Invalid ${stField}.outcome: expected "ok", "warn", or "error"`);
-          }
-          outcome = stRaw.outcome;
-        }
-        const step: ScenarioStep = {
-          nodeId: stNodeId,
-          title: assertNonEmptyString(stRaw.title, `${stField}.title`),
-          input: assertString(stRaw.input, `${stField}.input`),
-          rule: assertString(stRaw.rule, `${stField}.rule`),
-          output: assertString(stRaw.output, `${stField}.output`),
-        };
-        if (outcome !== undefined) step.outcome = outcome;
-        return step;
-      });
-      const scenario: BlueprintScenario = {
-        id,
-        title: sTitle,
-        description,
-        steps,
-      };
-      if (kind !== undefined) scenario.kind = kind;
-      return scenario;
-    });
-  }
 
   let iterations: BlueprintIteration[] | undefined;
   if (raw.iterations !== undefined) {
@@ -611,9 +595,27 @@ export function validateBlueprint(raw: unknown): Blueprint {
   if (createdAt !== undefined) blueprint.createdAt = createdAt;
   if (source !== undefined) blueprint.source = source;
   if (sourcePath !== undefined) blueprint.sourcePath = sourcePath;
-  if (scenarios !== undefined) blueprint.scenarios = scenarios;
   if (iterations !== undefined) blueprint.iterations = iterations;
+  if (mappedAt !== undefined) blueprint.mappedAt = mappedAt;
+  if (mappedRef !== undefined && COMMIT_RE.test(mappedRef)) blueprint.mappedRef = mappedRef;
   return blueprint;
+}
+
+function stringValues(record: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(record).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    ),
+  );
+}
+
+/** The commit is passed on to git, and the file can come from somebody else: it could be an option. */
+const COMMIT_RE = /^[0-9a-f]{40,64}$/;
+
+function readMoment(raw: unknown): CodeMoment | undefined {
+  if (!isRecord(raw) || !isRecord(raw.files) || typeof raw.commit !== "string") return undefined;
+  if (!COMMIT_RE.test(raw.commit)) return undefined;
+  return { commit: raw.commit, files: stringValues(raw.files) };
 }
 
 export function validateReview(raw: unknown): ReviewFile {
@@ -658,6 +660,7 @@ export function validateReview(raw: unknown): ReviewFile {
       `decisions[${index}].selectedOption`,
     );
     const note = assertOptionalString(dRaw.note, `decisions[${index}].note`);
+    const decidedAt = assertOptionalString(dRaw.decidedAt, `decisions[${index}].decidedAt`);
 
     const decision: ReviewDecision = {
       assumptionId,
@@ -667,6 +670,10 @@ export function validateReview(raw: unknown): ReviewFile {
     };
     if (selectedOption !== undefined) decision.selectedOption = selectedOption;
     if (note !== undefined) decision.note = note;
+    if (decidedAt !== undefined) decision.decidedAt = decidedAt;
+    if (isRecord(dRaw.files)) decision.files = stringValues(dRaw.files);
+    const code = readMoment(dRaw.code);
+    if (code) decision.code = code;
     return decision;
   });
 
@@ -690,6 +697,12 @@ export function validateReview(raw: unknown): ReviewFile {
       };
       const note = assertOptionalString(sRaw.note, `nodeSignoffs[${sIdx}].note`);
       if (note !== undefined) signoff.note = note;
+      if (sRaw.noteScope === "standing" || sRaw.noteScope === "once") {
+        signoff.noteScope = sRaw.noteScope;
+      }
+      if (isRecord(sRaw.files)) signoff.files = stringValues(sRaw.files);
+      const code = readMoment(sRaw.code);
+      if (code) signoff.code = code;
       return signoff;
     });
   }
@@ -741,6 +754,11 @@ export function validateEvidence(raw: unknown): EvidenceFile {
     };
     if (nodeId !== undefined) run.nodeId = nodeId;
     if (gitHead !== undefined) run.gitHead = gitHead;
+    if (isRecord(rRaw.files)) run.files = stringValues(rRaw.files);
+    if (typeof rRaw.ownId === "string") run.ownId = rRaw.ownId;
+    if (typeof rRaw.codeId === "string") run.codeId = rRaw.codeId;
+    if (typeof rRaw.treeHash === "string") run.treeHash = rRaw.treeHash;
+    if (rRaw.unstable === true) run.unstable = true;
     return run;
   });
 
@@ -841,7 +859,11 @@ export function atomicWriteText(filePath: string, content: string): void {
   mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmpPath, content, "utf8");
+    // PlanLens's own records are private to their owner; other files keep the permissions they had.
+    const isRecord = path.resolve(filePath).split(path.sep).includes(".planlens");
+    const before = isRecord ? undefined : statSync(filePath, { throwIfNoEntry: false });
+    writeFileSync(tmpPath, content, { encoding: "utf8", mode: isRecord || before ? 0o600 : 0o666 });
+    if (before) chmodSync(tmpPath, before.mode & 0o777);
     renameSync(tmpPath, filePath);
   } catch (err) {
     try {

@@ -1,26 +1,11 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { validateBlueprint } from "../src/engine/schema.js";
 import { resolveInitialTheme, THEME_STORAGE_KEY } from "../ui/src/theme.js";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const planlensRoot = path.resolve(testDir, "..");
-const repoRoot = path.resolve(planlensRoot, "..");
-
-function walkTsxFiles(dir: string): string[] {
-  const results: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      results.push(...walkTsxFiles(full));
-    } else if (entry.name.endsWith(".tsx")) {
-      results.push(full);
-    }
-  }
-  return results;
-}
 
 describe("v1.1 Obsidian Studio art-direction upgrade", () => {
   it("resolves theme defaulting to dark Obsidian Studio and honoring explicit light preference", () => {
@@ -53,7 +38,7 @@ describe("v1.1 Obsidian Studio art-direction upgrade", () => {
     expect(html).toContain("planlens:theme");
   });
 
-  it("ships spatial DAG studio canvas, Command Palette, Fleet KPI strip, and theme toggle", () => {
+  it("ships spatial DAG studio canvas, Command Palette, the strip over all projects, and theme toggle", () => {
     const graph = readFileSync(
       path.join(planlensRoot, "ui", "src", "components", "BlueprintGraph.tsx"),
       "utf8",
@@ -76,56 +61,13 @@ describe("v1.1 Obsidian Studio art-direction upgrade", () => {
       path.join(planlensRoot, "ui", "src", "components", "FleetOverview.tsx"),
       "utf8",
     );
-    expect(fleet).toContain("fleetKpiWorkspaces");
-    expect(fleet).toContain("fleetKpiProgress");
-    expect(fleet).toContain("fleetKpiHealth");
+    expect(fleet).toContain("t.fleetProjects");
+    expect(fleet).toContain("t.homeNow");
+    expect(fleet).toContain("t.fleetBroken");
 
     const app = readFileSync(path.join(planlensRoot, "ui", "src", "App.tsx"), "utf8");
     expect(app).toContain("CommandPalette");
     expect(app).toContain("handleToggleTheme");
     expect(app).toContain("cmdPaletteOpen");
-  });
-
-  it("validates req-1797779755218-e3fcb1 in place with lineage, tryIt presets, assumptions, and zero TSX violations", () => {
-    const bpPath = path.join(repoRoot, ".planlens", "blueprint.json");
-    const raw = JSON.parse(readFileSync(bpPath, "utf8"));
-    const bp = validateBlueprint(raw);
-
-    const nodeIds = new Set(bp.nodes.map((n) => n.id));
-    for (const id of [
-      "blueprint-protocol",
-      "reality-check-engine",
-      "local-server-cli",
-      "visual-workbench-ui",
-      "ai-runner-dispatch",
-      "fleet-orca-cockpit",
-      "ui-visual-polish",
-      "req-1797779755218-e3fcb1",
-    ]) {
-      expect(nodeIds.has(id), `missing node ${id}`).toBe(true);
-    }
-
-    const reqNode = bp.nodes.find((n) => n.id === "req-1797779755218-e3fcb1");
-    expect(reqNode?.expectedFiles.length).toBeGreaterThanOrEqual(10);
-    expect(reqNode?.verifyCmd).toBeTruthy();
-    expect(reqNode?.tryIt?.presets?.length).toBeGreaterThanOrEqual(2);
-    expect(reqNode?.assumptions?.length).toBeGreaterThanOrEqual(1);
-
-    const incoming = new Set(
-      bp.edges.filter((e) => e.to === "req-1797779755218-e3fcb1").map((e) => e.from),
-    );
-    expect(incoming.has("ui-visual-polish")).toBe(true);
-    expect(incoming.has("visual-workbench-ui")).toBe(true);
-    expect(incoming.has("fleet-orca-cockpit")).toBe(true);
-
-    const tsxFiles = walkTsxFiles(path.join(planlensRoot, "ui", "src"));
-    for (const file of tsxFiles) {
-      const rel = path.relative(planlensRoot, file);
-      const text = readFileSync(file, "utf8");
-      expect(text, rel).not.toMatch(/borderLeftWidth/);
-      expect(text, rel).not.toMatch(/text-\[\d+(?:\.\d+)?px\]/);
-      expect(text, rel).not.toMatch(/bg-gradient-/);
-      expect(text, rel).not.toMatch(/\bfont-(?:black|extrabold)\b/);
-    }
   });
 });

@@ -2,34 +2,24 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
-import { buildGitAutoBlueprint } from "../src/engine/gitAutoBlueprint.js";
-import { getBranchMergeBase, inspectGit } from "../src/engine/gitInspector.js";
+import { afterEach, describe, expect, inject, it } from "vitest";
+import { getBranchMergeBase } from "../src/engine/gitInspector.js";
 import { scanAddedLinesForFindings } from "../src/engine/honestyScanner.js";
 import {
-  extractToolActivity,
-  formatGateHookOutput,
-  generateClaudeHooksConfig,
   generateCodexAgentsBlock,
   generateCodexConfigTomlSnippet,
-  generateCursorHooksConfig,
-  generateGeminiHooksConfig,
-  isVerificationCommand,
+  generateHooks,
   mergeAgentsMd,
-  mergeClaudeHooksConfig,
-  mergeCursorHooksConfig,
-  mergeGeminiHooksConfig,
-} from "../src/engine/hooks.js";
+  mergeHooks,
+} from "../src/engine/hookInstall.js";
+import { extractToolActivity } from "../src/engine/hooks.js";
 import { parseMarkdownPlan } from "../src/engine/markdownFallback.js";
 import { validateBlueprint, validateEvidence } from "../src/engine/schema.js";
+import { isVerificationCommand } from "../src/engine/testCommand.js";
 import { loadWorkspaceSnapshot } from "../src/engine/workspace.js";
 import { startServer } from "../src/server/httpServer.js";
 
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PLANLENS_ROOT = path.resolve(TEST_DIR, "..");
-const REPO_ROOT = path.resolve(PLANLENS_ROOT, "..");
-const CLI_PATH = path.join(PLANLENS_ROOT, "dist", "cli.js");
+const CLI_PATH = path.join(inject("compiledDir"), "cli.js");
 
 const tempDirs: string[] = [];
 
@@ -49,22 +39,78 @@ afterEach(() => {
   }
 });
 
-describe("zero-token plan parsing & git auto-map", () => {
-  it("parses the real repo Markdown plan into 6 task nodes with goal, files, and verifyCmd", () => {
-    const planFile = path.join(REPO_ROOT, "docs/superpowers/plans/2026-12-19-planlens.md");
-    const md = readFileSync(planFile, "utf8");
-    const bp = parseMarkdownPlan(md, {
-      sourcePath: "docs/superpowers/plans/2026-12-19-planlens.md",
-    });
+const SKILL_PLAN = `# Shop Implementation Plan
+
+> **For agentic workers:** steps use checkbox (\`- [ ]\`) syntax for tracking.
+
+**Goal:** Sell things without ever charging twice.
+
+**Architecture:** One package with a price list and a till.
+
+**Tech Stack:** Node.js, TypeScript, Vitest
+
+## Global Constraints
+
+- No runtime dependencies.
+
+## File Structure Map
+
+\`\`\`text
+shop/src/prices.ts
+\`\`\`
+
+---
+
+### Task 1: Price List
+
+**Files:**
+- Create: \`package.json\`, \`src/prices.ts\`
+- Test: \`test/prices.test.ts\`
+
+**Interfaces:**
+- Produces:
+  - \`prices.ts\`: \`priceOf(id: string): number\`
+
+- [ ] **Step 1: Write failing tests in \`test/prices.test.ts\`**
+  - \`priceOf rejects an unknown id\`
+
+- [ ] **Step 2: Run tests to verify failure**
+  - Run: \`npm test -- test/prices.test.ts\`
+  - Expected: FAIL (\`Cannot find module '../src/prices.js'\`).
+
+- [ ] **Step 3: Implement \`src/prices.ts\`**
+
+- [ ] **Step 4: Commit**
+  - \`git commit -m "feat: price list"\`
+
+---
+
+### Task 2: Till
+
+**Files:**
+- Create: \`src/till.ts\`
+- Modify: \`src/prices.ts\`
+- Test: \`test/till.test.ts\`
+
+- [ ] **Step 1: Write failing tests**
+  - Run: \`npm test -- test/till.test.ts\`
+`;
+
+describe("zero-token plan parsing & projects without a plan", () => {
+  it("parses a plan as planning skills write it into its tasks, with goal, files and commands", () => {
+    const sourcePath = "docs/superpowers/plans/2026-12-19-shop.md";
+    const bp = parseMarkdownPlan(SKILL_PLAN, { sourcePath });
 
     expect(() => validateBlueprint(bp)).not.toThrow();
     expect(bp.source).toBe("markdown-fallback");
-    expect(bp.sourcePath).toBe("docs/superpowers/plans/2026-12-19-planlens.md");
-    expect(bp.goal).toBeTruthy();
-    expect(bp.nodes.length).toBe(6);
-    expect(bp.nodes[0]!.title).toMatch(/^Task 1/i);
-    expect(bp.nodes[0]!.expectedFiles.length).toBeGreaterThan(0);
-    expect(bp.nodes.some((n) => Boolean(n.verifyCmd))).toBe(true);
+    expect(bp.sourcePath).toBe(sourcePath);
+    expect(bp.goal).toMatch(/^Sell things/);
+    expect(bp.nodes.map(({ title }) => title)).toEqual([
+      expect.stringMatching(/^Task 1/),
+      expect.stringMatching(/^Task 2/),
+    ]);
+    expect(bp.nodes[0]!.expectedFiles).toContain("src/prices.ts");
+    expect(bp.nodes.every(({ verifyCmd }) => Boolean(verifyCmd))).toBe(true);
   });
 
   it("extracts explicit Assumption/Decision lines with inline options and risk levels", () => {
@@ -87,8 +133,8 @@ describe("zero-token plan parsing & git auto-map", () => {
     expect(node.assumptions![1]!.risk).toBe("high");
   });
 
-  it("builds git-auto blueprint grouping changed files and ignoring .planlens/*", async () => {
-    const dir = createTempDir("planlens-git-auto-");
+  it("compares a branch without a plan with its merge base, and makes no milestones up", async () => {
+    const dir = createTempDir("planlens-no-plan-");
     git(dir, "init", "-b", "main");
     git(dir, "config", "user.name", "Test");
     git(dir, "config", "user.email", "test@example.com");
@@ -99,31 +145,20 @@ describe("zero-token plan parsing & git auto-map", () => {
     const mainSha = git(dir, "rev-parse", "HEAD");
     git(dir, "checkout", "-b", "feat/auto");
     mkdirSync(path.join(dir, "src", "api"), { recursive: true });
-    mkdirSync(path.join(dir, ".planlens"), { recursive: true });
     writeFileSync(path.join(dir, "src", "api", "a.ts"), "export const a = 1;\n");
-    writeFileSync(path.join(dir, "src", "api", "b.ts"), "export const b = 2;\n");
     writeFileSync(path.join(dir, "index.ts"), "export {};\n");
-    writeFileSync(path.join(dir, ".planlens", "evidence.json"), '{"runs":[]}');
     git(dir, "add", "src", "index.ts");
     git(dir, "commit", "-m", "feat");
 
     const mergeBase = await getBranchMergeBase(dir);
     expect(mergeBase).toBe(mainSha);
 
-    const gitSnap = await inspectGit(dir, mergeBase);
-    const autoBp = buildGitAutoBlueprint(gitSnap, dir);
-    expect(() => validateBlueprint(autoBp)).not.toThrow();
-    expect(autoBp.source).toBe("git-auto");
-    expect(autoBp.nodes.map((n) => n.title)).toEqual(["Root Files", "src/api"]);
-    expect(autoBp.nodes.some((n) => n.expectedFiles.some((f) => f.startsWith(".planlens")))).toBe(
-      false,
-    );
-
-    // loadWorkspaceSnapshot automatically picks merge-base + git-auto with zero config
     const snap = await loadWorkspaceSnapshot(dir);
-    expect(snap.blueprint.source).toBe("git-auto");
+    expect(snap.nodes).toEqual([]);
     expect(snap.git.baseRef).toBe(mainSha);
-    expect(snap.summary.scopeDriftCount).toBe(0);
+    expect(snap.git.files.map((file) => file.path)).toEqual(["index.ts", "src/api/a.ts"]);
+    // A plan that an older version made up and stored can still be read.
+    expect(validateBlueprint({ ...snap.blueprint, source: "git-auto" }).source).toBe("git-auto");
   });
 });
 
@@ -138,48 +173,7 @@ describe("zero-token hooks & run wrapper", () => {
     expect(isVerificationCommand("cat README.md")).toBe(false);
   });
 
-  it("formats native gate hook output and merges Claude hooks idempotently", () => {
-    const baseSub = {
-      submissionId: "s1",
-      submittedAt: "2026-12-19T20:00:00Z",
-      locale: "zh" as const,
-      review: {
-        blueprintVersion: "1",
-        reviewedAt: "2026-12-19T20:00:00Z",
-        overallStatus: "approved" as const,
-        decisions: [],
-      },
-      feedbackMarkdown: "All good",
-      deliveredToWaiters: 1,
-      summary: {
-        totalNodes: 1,
-        verifiedCount: 1,
-        failedOrDriftCount: 0,
-        inProgressCount: 0,
-        unverifiedCount: 0,
-        notStartedCount: 0,
-        pendingAssumptionsCount: 0,
-        warningsCount: 0,
-        scopeDriftCount: 0,
-      },
-    };
-    expect(formatGateHookOutput({ ...baseSub, overallStatus: "approved" })).toEqual({
-      continue: true,
-      systemMessage: "All good",
-      phase: "approved",
-    });
-    expect(
-      formatGateHookOutput({
-        ...baseSub,
-        overallStatus: "changes_requested",
-        feedbackMarkdown: "Please adjust timeout",
-      }),
-    ).toEqual({
-      decision: "block",
-      reason: "Please adjust timeout",
-      phase: "pre_impl",
-    });
-
+  it("merges Claude hooks idempotently", () => {
     const existing = {
       hooks: {
         PostToolUse: [
@@ -191,9 +185,9 @@ describe("zero-token hooks & run wrapper", () => {
       },
       permissions: { allow: ["Bash"] },
     };
-    const gen = generateClaudeHooksConfig("npx planlens");
-    const merged1 = mergeClaudeHooksConfig(existing, gen);
-    const merged2 = mergeClaudeHooksConfig(merged1, gen);
+    const gen = generateHooks("claude", { prefix: "npx planlens" });
+    const merged1 = mergeHooks("claude", existing, gen);
+    const merged2 = mergeHooks("claude", merged1, gen);
     expect(merged2).toEqual(merged1);
     const postHooks = (merged1.hooks as { PostToolUse: Array<{ matcher: string }> }).PostToolUse;
     expect(postHooks).toHaveLength(2);
@@ -255,11 +249,11 @@ describe("zero-token hooks & run wrapper", () => {
     expect(evidence.runs[0]!.outputTail).toContain("wrapped-ok");
   });
 
-  it("normalizes Cursor, Gemini, and Codex hook payloads and formats host-specific gate outputs", () => {
+  it("normalizes Cursor, Gemini, and Codex hook payloads", () => {
     const cwd = "/repo";
     expect(
       extractToolActivity({ hook_event_name: "afterFileEdit", file_path: "/repo/src/a.ts" }, cwd),
-    ).toEqual({ kind: "edit", filePath: "src/a.ts" });
+    ).toEqual({ kind: "edit", filePaths: ["src/a.ts"] });
     expect(
       extractToolActivity(
         {
@@ -300,76 +294,35 @@ describe("zero-token hooks & run wrapper", () => {
         cwd,
       ),
     ).toEqual({ kind: "notify", message: "Implemented multi-terminal hooks." });
-
-    const rejectedSub = {
-      submissionId: "s2",
-      submittedAt: "2026-12-19T20:00:00Z",
-      overallStatus: "changes_requested" as const,
-      locale: "zh" as const,
-      review: {
-        blueprintVersion: "1",
-        reviewedAt: "2026-12-19T20:00:00Z",
-        overallStatus: "changes_requested" as const,
-        decisions: [],
-      },
-      feedbackMarkdown: "Change timeout to 3s",
-      deliveredToWaiters: 1,
-      summary: {
-        totalNodes: 1,
-        verifiedCount: 0,
-        failedOrDriftCount: 0,
-        inProgressCount: 1,
-        unverifiedCount: 0,
-        notStartedCount: 0,
-        pendingAssumptionsCount: 0,
-        warningsCount: 0,
-        scopeDriftCount: 0,
-      },
-    };
-    expect(formatGateHookOutput(rejectedSub, "cursor")).toEqual({
-      permission: "deny",
-      userMessage: "PlanLens review requested changes",
-      agentMessage: "Change timeout to 3s",
-      phase: "pre_impl",
-    });
-    expect(formatGateHookOutput(rejectedSub, "gemini")).toEqual({
-      decision: "deny",
-      reason: "Change timeout to 3s",
-      phase: "pre_impl",
-    });
-    expect(
-      formatGateHookOutput({ ...rejectedSub, overallStatus: "approved" }, "auto", {
-        cursor_version: "1.0",
-      }),
-    ).toEqual({ permission: "allow", phase: "approved" });
-    expect(
-      formatGateHookOutput({ ...rejectedSub, overallStatus: "approved" }, "auto", {
-        hook_event_name: "BeforeTool",
-      }),
-    ).toEqual({ decision: "allow", phase: "approved" });
   });
 
   it("generates and merges Cursor, Gemini, and Codex configs idempotently", () => {
-    const cursorGen = generateCursorHooksConfig("npx planlens");
-    const c1 = mergeCursorHooksConfig(
+    const cursorGen = generateHooks("cursor", { prefix: "npx planlens" });
+    const c1 = mergeHooks(
+      "cursor",
       { hooks: { afterFileEdit: [{ command: "echo hi" }] } },
       cursorGen,
     );
-    const c2 = mergeCursorHooksConfig(c1, cursorGen);
+    const c2 = mergeHooks("cursor", c1, cursorGen);
     expect(c2).toEqual(c1);
     expect((c1.hooks as { afterFileEdit: unknown[] }).afterFileEdit).toHaveLength(2);
 
-    const geminiGen = generateGeminiHooksConfig("npx planlens");
-    const g1 = mergeGeminiHooksConfig({}, geminiGen);
-    const g2 = mergeGeminiHooksConfig(g1, geminiGen);
+    const geminiGen = generateHooks("gemini", { prefix: "npx planlens" });
+    const g1 = mergeHooks("gemini", {}, geminiGen);
+    const g2 = mergeHooks("gemini", g1, geminiGen);
     expect(g2).toEqual(g1);
-    expect((g1.hooks as { BeforeTool: unknown[] }).BeforeTool).toHaveLength(1);
+    expect((g1.hooks as { AfterTool: unknown[] }).AfterTool).toHaveLength(1);
 
     const block = generateCodexAgentsBlock("npx planlens");
     const m1 = mergeAgentsMd("# Repo Guidelines\n", block);
     const m2 = mergeAgentsMd(m1, block);
     expect(m2).toBe(m1);
     expect(m1).toContain("# Repo Guidelines");
+    // Every command an agent is told to run has to exist.
+    const help = execFileSync("node", [CLI_PATH, "--help"], { encoding: "utf8" });
+    const told = [...block.matchAll(/`npx (planlens [a-z]+(?: [a-z]+)?)/g)].map((m) => m[1]);
+    expect(told).toEqual(expect.arrayContaining(["planlens rule set", "planlens deadend add"]));
+    for (const command of told) expect(help).toContain(command);
     expect(generateCodexConfigTomlSnippet("npx planlens")).toBe(
       'notify = ["npx","planlens","hook","notify"]',
     );
@@ -390,13 +343,13 @@ describe("zero-token hooks & run wrapper", () => {
     const md = `# Sample
 ## Task 1: Build Feature
 - [ ] **Step 1: Scaffold files in \`src/a.ts\`**
-- [ ] Keep API compatible with v1
+- [ ] Keep API compatible with v1? (yes | no)
 - [ ] Run tests
 `;
     const bp = parseMarkdownPlan(md);
     expect(bp.nodes).toHaveLength(1);
     expect(bp.nodes[0]!.assumptions?.map((a) => a.statement)).toEqual([
-      "Keep API compatible with v1",
+      "Keep API compatible with v1?",
     ]);
     expect(bp.nodes[0]!.summary).not.toContain("**");
     expect(bp.nodes[0]!.summary).not.toContain("`");
@@ -452,10 +405,19 @@ describe("zero-token hooks & run wrapper", () => {
       };
       expect(afterAccept.scopeDriftFiles).toEqual([]);
 
-      // Commit everything and rebase baseRef to HEAD
+      // Commit everything and, once the milestone is settled, rebase baseRef to HEAD
       git(dir, "add", "src/extra.ts");
       git(dir, "commit", "-m", "add extra");
       const newHead = git(dir, "rev-parse", "HEAD");
+      const signed = await fetch(`${server.url}/api/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decisions: [],
+          nodeSignoffs: [{ nodeId: "node-a", action: "accepted" }],
+        }),
+      });
+      expect(signed.status).toBe(200);
 
       const rebaseRes = await fetch(`${server.url}/api/scope/rebase`, {
         method: "POST",

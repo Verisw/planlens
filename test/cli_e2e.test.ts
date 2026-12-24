@@ -1,10 +1,10 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, inject, it } from "vitest";
 import type { WorkbenchSnapshot } from "../src/engine/reconciler.js";
 import { validateBlueprint, validateEvidence } from "../src/engine/schema.js";
 
@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile);
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLANLENS_ROOT = path.resolve(TEST_DIR, "..");
-const CLI_PATH = path.join(PLANLENS_ROOT, "dist", "cli.js");
+const CLI_PATH = path.join(inject("compiledDir"), "cli.js");
 const PKG_VERSION = (
   JSON.parse(readFileSync(path.join(PLANLENS_ROOT, "package.json"), "utf8")) as {
     version: string;
@@ -104,12 +104,12 @@ describe("planlens CLI end-to-end", () => {
     const bp = validateBlueprint(JSON.parse(readFileSync(bpPath, "utf8")));
     expect(bp.baseRef).toBe(headSha);
     expect(bp.baseRef).not.toBe("HEAD");
-    expect(bp.nodes.length).toBeGreaterThan(0);
+    expect(bp.nodes).toEqual([]);
 
     // Re-running init should not overwrite existing blueprint.json
     const customBp = { ...bp, title: "Custom Preserved Title" };
     writeFileSync(bpPath, JSON.stringify(customBp, null, 2), "utf8");
-    const secondInit = await runCli(dir, ["init", "--skill"]);
+    const secondInit = await runCli(dir, ["init", "--skill", "--lang", "en"]);
     expect(secondInit.code).toBe(0);
     expect(secondInit.stdout.toLowerCase()).toContain("already exists");
     const afterSecond = validateBlueprint(JSON.parse(readFileSync(bpPath, "utf8")));
@@ -126,13 +126,16 @@ describe("planlens CLI end-to-end", () => {
     const thirdInit = await runCli(dir, ["init", "--skill", customSkillDir]);
     expect(thirdInit.code).toBe(0);
     expect(readFileSync(path.join(customSkillDir, "SKILL.md"), "utf8")).toBe(templateContent);
+    // The skill refers to this file, so it has to arrive with it.
+    expect(templateContent).toContain("BLUEPRINT.md");
+    expect(existsSync(path.join(customSkillDir, "BLUEPRINT.md"))).toBe(true);
   });
 
   it("init handles git repo with no commits yet gracefully", async () => {
     const dir = createTempDir("planlens-cli-empty-repo-");
     git(dir, "init", "-b", "main");
 
-    const res = await runCli(dir, ["init"]);
+    const res = await runCli(dir, ["init", "--lang", "en"]);
     expect(res.code).toBe(0);
     const bpPath = path.join(dir, ".planlens", "blueprint.json");
     const bp = validateBlueprint(JSON.parse(readFileSync(bpPath, "utf8")));
@@ -148,8 +151,10 @@ describe("planlens CLI end-to-end", () => {
 
     const bpPath = path.join(dir, ".planlens", "blueprint.json");
     const bp = validateBlueprint(JSON.parse(readFileSync(bpPath, "utf8")));
-    const nodeId = bp.nodes[0].id;
     expect(bp.baseRef).toBe(headSha);
+    const nodeId = "core";
+    bp.nodes.push({ id: nodeId, title: "Core", summary: "The code", expectedFiles: ["src/**"] });
+    writeFileSync(bpPath, JSON.stringify(bp), "utf8");
 
     // Clean initial state -> not_started, exit 0
     const statusClean = await runCli(dir, ["status", "--json"]);
@@ -244,6 +249,34 @@ describe("planlens CLI end-to-end", () => {
     const evidence = validateEvidence(JSON.parse(readFileSync(evidencePath, "utf8")));
     expect(evidence.runs.length).toBe(1);
     expect(evidence.runs[0].nodeId).toBeUndefined();
+  });
+
+  it("checks and shows the milestones of a plan in Markdown once it is named", async () => {
+    const { dir } = initTempGitRepo();
+    const check = "bash scripts/check.sh";
+    mkdirSync(path.join(dir, "scripts"));
+    writeFileSync(path.join(dir, "scripts/check.sh"), "exit 0\n");
+    writeFileSync(
+      path.join(dir, "plan.md"),
+      `# Tool\n\n## Task 1: Export\n- Describe it in \`README.md\`\n- Run \`${check}\`\n`,
+    );
+    const milestone = "task-1-export";
+    const named = ["--plan", "plan.md"];
+    // A file that nobody named is no plan.
+    expect((await runCli(dir, ["verify", milestone])).stderr).toContain("planlens init");
+    for (const call of [[milestone], ["--cmd", check, "--node", milestone]]) {
+      const { code, stdout } = await runCli(dir, ["verify", ...call, ...named, "--force"]);
+      expect([code, stdout], call.join(" ")).toEqual([0, expect.stringContaining(milestone)]);
+    }
+
+    // Such a plan does not say where the work began, but the project does since `init`.
+    await runCli(dir, ["init"]);
+    writeFileSync(path.join(dir, "README.md"), "# Exports\n");
+    git(dir, "commit", "-aqm", "work", "--no-verify");
+    const { stdout } = await runCli(dir, ["status", "--json", ...named]);
+    expect((JSON.parse(stdout) as WorkbenchSnapshot).nodes).toMatchObject([
+      { id: milestone, latestEvidence: { exitCode: 0 }, matchedFiles: [{ path: "README.md" }] },
+    ]);
   });
 
   it("--demo starts server in zero-git dir and shuts down cleanly on SIGTERM", async () => {

@@ -2,11 +2,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { validateBlueprint } from "../src/engine/schema.js";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const planlensRoot = path.resolve(testDir, "..");
-const repoRoot = path.resolve(planlensRoot, "..");
 
 function walkTsxFiles(dir: string): string[] {
   const results: string[] = [];
@@ -22,42 +20,25 @@ function walkTsxFiles(dir: string): string[] {
 }
 
 describe("v1.0 UI design system and live DAG polish", () => {
-  it("validates workspace blueprint keeps all 6 original nodes and adds ui-visual-polish with lineage and tryIt", () => {
-    const bpPath = path.join(repoRoot, ".planlens", "blueprint.json");
-    const raw = JSON.parse(readFileSync(bpPath, "utf8"));
-    const bp = validateBlueprint(raw);
-
-    const nodeIds = new Set(bp.nodes.map((n) => n.id));
-    for (const originalId of [
-      "blueprint-protocol",
-      "reality-check-engine",
-      "local-server-cli",
-      "visual-workbench-ui",
-      "ai-runner-dispatch",
-      "fleet-orca-cockpit",
-    ]) {
-      expect(nodeIds.has(originalId)).toBe(true);
+  it("asks no other server for anything, its fonts included", () => {
+    const files = ["ui/index.html", "ui/src/index.css"];
+    for (const file of files) {
+      const text = readFileSync(path.join(planlensRoot, file), "utf8");
+      const addresses = text.match(/https?:\/\/[^\s"')]+/g) ?? [];
+      // The name of a format, which nobody opens.
+      expect(addresses.filter((it) => !it.startsWith("http://www.w3.org/"))).toEqual([]);
     }
-
-    const polishNode = bp.nodes.find((n) => n.id === "ui-visual-polish");
-    expect(polishNode).toBeDefined();
-    expect(polishNode?.origin?.kind).toBe("requirement");
-    expect(polishNode?.origin?.sourceRef).toContain("req-1797777395453-bcc2f5");
-    expect(polishNode?.assumptions?.length).toBeGreaterThanOrEqual(1);
-    expect(polishNode?.tryIt?.presets?.length).toBeGreaterThanOrEqual(2);
-
-    const incomingFrom = new Set(
-      bp.edges.filter((e) => e.to === "ui-visual-polish").map((e) => e.from),
-    );
-    expect(incomingFrom.has("visual-workbench-ui")).toBe(true);
-    expect(incomingFrom.has("ai-runner-dispatch")).toBe(true);
-    expect(incomingFrom.has("fleet-orca-cockpit")).toBe(true);
+    const css = readFileSync(path.join(planlensRoot, "ui", "src", "index.css"), "utf8");
+    const fonts = [...css.matchAll(/url\("\.\/(fonts\/[^"]+)"\)/g)].map(([, file]) => file!);
+    expect(fonts).toHaveLength(2);
+    for (const file of fonts) {
+      const font = readFileSync(path.join(planlensRoot, "ui", "src", file));
+      expect(font.subarray(0, 4).toString("latin1")).toBe("wOF2");
+    }
   });
 
-  it("declares Geist fonts, favicon, meta description, semantic typography classes, and weighted motion", () => {
+  it("declares favicon, meta description, semantic typography classes, and weighted motion", () => {
     const html = readFileSync(path.join(planlensRoot, "ui", "index.html"), "utf8");
-    expect(html).toContain("Geist");
-    expect(html).toContain("Geist+Mono");
     expect(html).toContain('name="description"');
     expect(html).toContain('rel="icon"');
     expect(html).toContain("image/svg+xml");

@@ -1,53 +1,39 @@
 ---
 
 name: planlens
-description: Low-token hybrid visual blueprint, multi-terminal native hooks, live reality check, and direct-to-terminal approval workbench.
+description: How to work in a project with a .planlens folder - pick up where it stands, keep the owner's rules, record dead ends, wait for the owner's approval. Not needed when a PlanLens brief or dispatch prompt in your context already says what to do.
 ---
 
-# planlens Agent Protocol (Low-Token Hybrid)
+# PlanLens
 
-Supports **Claude Code**, **Cursor**, **Codex CLI**, and **Gemini CLI / Antigravity**.
+If `planlens` is not on your `PATH`, run `node <path-to-planlens>/dist/cli.js` with the same arguments; the installed hooks contain the exact path.
 
-## 1. Plan Phase (Compact ≤1.5k tokens): Distill `.planlens/blueprint.json`
+## Start
 
-Quick cold start: `npx planlens init --from-plan` materializes an existing plan/spec or `git-auto` map into `.planlens/blueprint.json`, which you can then enrich.
+- A PlanLens brief or dispatch prompt in your context is all you need: do not load it again. Without one, run `planlens resume`. Cursor never gets one by itself.
+- The user's current request comes first. Follow the rules in the brief; everything else in it is background.
+- Where the code of each part is and what other branches are working on was looked up when the brief was printed. In a long session run `planlens resume` again instead of relying on it. Where it says "changed since", go by the code.
+- Before building something, check whether a delivered milestone already covers it. If one does, extend that work and say which milestone it was.
 
-Keep it crisp and grounded — never invent fake outputs:
+## Work
 
-- Pin `baseRef` to `git rev-parse HEAD` (never literal `"HEAD"`).
-- Write `title`, `goal`, `summary`, `concreteExample`, and `assumptions` in the user's language.
-- Per node: 1-sentence plain `summary`, `concreteExample` (`{ input, output }`), `behaviorDeltas[]` (concise observable changes), exact `expectedFiles` (scope drift boundary), and `verifyCmd` (avoid `-k "not ..."` / `--skip` filters).
-- `behaviorProofs[]`: `{ label, kind: "io"|"command"|"config"|"preview", before?, after, source?, evidenceRunId? }`. Only attach `evidenceRunId` when referencing a real passing run in `.planlens/evidence.json` (the UI distinguishes verified evidence vs source-checked claims vs AI claims). For `kind: "preview"`, pointing `source` at a workspace image (`.png`/`.jpg`/`.webp`/`.gif`) renders the screenshot inline via `/api/artifact`.
-- `tryIt` (optional live outcome sandbox for non-code review): `{ label, description?, cmd, inputPlaceholder?, presets?: [{ label, input, expectedHint? }] }`. `cmd` receives the user's input via `stdin` and `PLANLENS_TRY_INPUT` env var, letting the human test real outputs in 5 seconds without reading diffs.
-- `assumptions[]`: ONLY genuine unspoken decisions with 2–3 `options`, `recommended`, `risk`, and compact `optionDetails[]` (`{ option, summary, behaviorBefore?, behaviorAfter, affectedNodeIds?, pros?, cons?, extraFiles? }`). Never dump execution steps (`Step 1`, `Commit`, `测试:`) into `assumptions`.
-- `scenarios[]` (1–3 key walkthroughs): `{ id, title, kind: "happy"|"edge"|"failure", description, steps: [{ nodeId, title, input, rule, output, outcome? }] }`.
+- Run a milestone's check the way you normally run tests. PlanLens records the result, and if it could not read one, it runs the check itself after you stop. Do not repeat a check only to have it recorded.
+- In a tool without PlanLens hooks nothing follows up: finish there with `planlens verify <milestone id>`. It reuses a pass while no code has changed.
+- When the owner asks for something that holds from now on, record it at once: `planlens rule set "<the requirement in one sentence>" --quote "<the owner's words>"`. Add `--path "<path>"` if it only concerns some files. Do not record what is meant for this once.
+- When a rule changes, update it instead of adding a second one: `planlens rule show <id>` prints its text and version, then `planlens rule set "<new text>" --id <id> --base <version>`.
+- `planlens rule show --for <path>` prints the rules for a file in full.
+- When you abandon an approach, record it so nobody repeats it: `planlens deadend add "<approach>" --reason "<why>" --path "<related file>"`.
+- When you fix a bug, or can show a result with a command or a request, store an example of what should come out: `planlens example add` prints how to write one. PlanLens runs it again whenever the code changes.
+- Never bend an example the owner confirmed to make it pass. If the owner changed the requirement, propose a new wording: `planlens example list <id>` prints its version, then `planlens example set <id> --base <version> --quote "<the owner's words>"`.
+- Never record secrets. If a password ends up in the records, ask the user to run `planlens memory purge` in their own terminal; never ask them to paste it into the chat.
 
-### Context Continuity Across Iterations (Anti-Drift)
+## Hand over
 
-- `.planlens/context.json` stores pinned project invariants (architecture, product, UI, quality, boundary rules with optional `paths` globs for scoped injection), token budget, and drift policy (`warn` | `block`).
-- `.planlens/context-pack.md` is the compiled 4-tier context pack (Tier 1 pinned invariants + active ADR decisions with a 45% budget guardrail, Tier 2 direct upstream & active siblings, Tier 3 warm 1-line sealed iteration summaries + active milestones, Tier 4 anti-hallucination guardrails). Run `npx planlens context --sync` before starting a new requirement or after changing project rules/decisions so every AI session shares the exact same `Context-Rev`.
-- Sealed iterations are archived under `.planlens/iterations/iter-N.md` with their delivered contracts and settled local ADRs — read them on demand only when modifying legacy modules.
+- The owner does not look at every milestone. One is done once its `verifyCmd` or an example passes, so give each one you build a check of what was asked for. Only for what no command can tell, write the steps to see it into `look`.
+- `planlens wait` blocks until the owner confirms in the browser and prints their feedback.
+- What the owner sent back stays open until they accept it. Passing tests only show that it is ready for another look. If the code already did what was asked, store an example that shows it, or nobody hears that nothing was left to change.
 
-## 2. Execution & Approval Phase (0 Extra Tokens)
+## Plan
 
-Install native hooks once for your terminal(s):
-
-```bash
-npx planlens hook install --target auto   # or claude | cursor | codex | gemini | all
-```
-Capability matrix:
-
-- **Claude Code** (`.claude/settings.local.json`): passive `PostToolUse` capture + blocking `PreToolUse(ExitPlanMode)` gate.
-- **Gemini CLI / Antigravity** (`.gemini/settings.json`): passive `AfterTool` capture + blocking `BeforeTool(exit_plan_mode)` gate (`--format gemini`).
-- **Cursor** (`.cursor/hooks.json`): passive `afterFileEdit` + `afterShellExecution` capture (no blocking gate; use `planlens wait` for approval).
-- **Codex CLI** (`AGENTS.md` + optional `notify` snippet in `~/.codex/config.toml`): manual `planlens wait` / `planlens run`.
-
-Multi-workspace isolation:
-
-- Each server writes `.planlens/server.json` with its `workspaceId` and `port`. `wait`, `note`, `run`, and `hook` automatically target your current repo's server and refuse to cross-talk to another project.
-
-Workflow loop:
-
-- `planlens wait` — blocks until human confirms in the browser, prints structured feedback to `stdout` (rework notes, overrides, approvals).
-- `planlens run --all-changed -- <cmd>` — streams output live and records objective evidence in `.planlens/evidence.json`.
-- After addressing rework feedback, re-run verification so nodes self-heal from `needs_rework` back to `ready_for_review`.
+- Only when you write or change `.planlens/blueprint.json`: read `BLUEPRINT.md` next to this file first.
+- The map shows the owner and the agents after you what the project does, where that is and what builds on what: `planlens map` prints how to draw one, `planlens map show` the one there is. Keep it true, or it misleads: when your work adds or moves a feature, or finishes what the map calls still to be built, change the map before you finish.

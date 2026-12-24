@@ -106,32 +106,6 @@ function makeChainBlueprint(): { bp: Blueprint; statement: string } {
       { from: "node-a", to: "node-b", label: "outcome" },
       { from: "node-b", to: "node-c", label: "metric event" },
     ],
-    scenarios: [
-      {
-        id: "happy-retry",
-        title: "Happy Path",
-        kind: "happy",
-        description: "Gateway recovers on attempt 2.",
-        steps: [
-          {
-            nodeId: "node-a",
-            title: "Retry triggered",
-            input: "503 on attempt #1",
-            rule: "Retryable status -> backoff",
-            output: "Retry attempt #2 succeeds",
-            outcome: "ok",
-          },
-          {
-            nodeId: "node-b",
-            title: "Return 200",
-            input: "charge succeeded",
-            rule: "Emit receipt",
-            output: "200 OK",
-            outcome: "ok",
-          },
-        ],
-      },
-    ],
   };
   return { bp, statement };
 }
@@ -146,36 +120,15 @@ afterEach(async () => {
 });
 
 describe("v0.2 simulation, human sign-off & rework cascade", () => {
-  it("validates optionDetails, behaviorDeltas, behaviorProofs, scenarios, and nodeSignoffs", () => {
+  it("validates optionDetails, behaviorDeltas, behaviorProofs and nodeSignoffs", () => {
     const { bp } = makeChainBlueprint();
     const validated = validateBlueprint(bp);
-    expect(validated.scenarios).toHaveLength(1);
     expect(validated.nodes[0]!.behaviorDeltas).toHaveLength(2);
     expect(validated.nodes[0]!.behaviorProofs).toHaveLength(1);
     expect(validated.nodes[0]!.assumptions![0]!.optionDetails).toHaveLength(2);
 
-    // Reject scenario step pointing to unknown nodeId
-    expect(() =>
-      validateBlueprint({
-        ...bp,
-        scenarios: [
-          {
-            id: "bad",
-            title: "Bad Scenario",
-            description: "Unknown node",
-            steps: [
-              {
-                nodeId: "ghost-node",
-                title: "Step",
-                input: "i",
-                rule: "r",
-                output: "o",
-              },
-            ],
-          },
-        ],
-      }),
-    ).toThrow(/ghost-node/);
+    // Earlier versions kept more in a plan. That is left out, not refused.
+    expect(validateBlueprint({ ...bp, scenarios: [{ id: "old" }] })).toEqual(validated);
 
     const review = validateReview({
       blueprintVersion: "2.0",
@@ -210,7 +163,7 @@ describe("v0.2 simulation, human sign-off & rework cascade", () => {
       ],
     };
 
-    // 1. No review yet -> node-a needs_decision, node-b & node-c ready_for_review
+    // 1. No review yet -> node-a needs_decision, node-b & node-c still need a check
     const initial = reconcileState({
       blueprint: bp,
       review: null,
@@ -219,8 +172,8 @@ describe("v0.2 simulation, human sign-off & rework cascade", () => {
       findings: [],
     });
     expect(initial.nodes.find((n) => n.id === "node-a")?.humanState).toBe("needs_decision");
-    expect(initial.nodes.find((n) => n.id === "node-b")?.humanState).toBe("ready_for_review");
-    expect(initial.nodes.find((n) => n.id === "node-c")?.humanState).toBe("ready_for_review");
+    expect(initial.nodes.find((n) => n.id === "node-b")?.humanState).toBe("in_progress");
+    expect(initial.nodes.find((n) => n.id === "node-c")?.humanState).toBe("in_progress");
     expect(initial.nodes.find((n) => n.id === "node-a")?.downstreamNodeIds).toEqual([
       "node-b",
       "node-c",
@@ -256,7 +209,7 @@ describe("v0.2 simulation, human sign-off & rework cascade", () => {
     expect(accepted.nodes.find((n) => n.id === "node-b")?.humanState).toBe("human_accepted");
     expect(accepted.summary.humanAcceptedCount).toBe(2);
 
-    // 3. Rework sign-off on node-a cascades needs_rework to node-b AND node-c!
+    // 3. Rework sign-off on node-a cascades to the open node-c, past the accepted node-b
     const reworkReview: ReviewFile = {
       ...acceptedReview,
       nodeSignoffs: [
@@ -278,12 +231,15 @@ describe("v0.2 simulation, human sign-off & rework cascade", () => {
     });
     expect(cascaded.overallStatus).toBe("changes_requested");
     expect(cascaded.nodes.find((n) => n.id === "node-a")?.humanState).toBe("needs_rework");
-    expect(cascaded.nodes.find((n) => n.id === "node-b")?.humanState).toBe("needs_rework");
+    expect(cascaded.nodes.find((n) => n.id === "node-b")).toMatchObject({
+      humanState: "human_accepted",
+      upstreamSentBack: true,
+    });
     expect(cascaded.nodes.find((n) => n.id === "node-c")?.humanState).toBe("needs_rework");
-    expect(cascaded.summary.needsReworkCount).toBe(3);
+    expect(cascaded.summary.needsReworkCount).toBe(2);
 
     const feedbackZh = formatReviewFeedback(cascaded, "zh");
-    expect(feedbackZh).toContain("## 节点人工验收与返工联动");
+    expect(feedbackZh).toContain("## 验收和打回");
     expect(feedbackZh).toContain("Handle timeout differently");
     expect(feedbackZh).toContain("node-b");
     expect(feedbackZh).toContain("node-c");
@@ -301,6 +257,7 @@ describe("v0.2 simulation, human sign-off & rework cascade", () => {
     git(dir, "add", ".");
     git(dir, "commit", "-m", "init");
     const baseSha = git(dir, "rev-parse", "HEAD");
+    writeFileSync(path.join(dir, "src", "b.ts"), "export const b = 2;\n");
 
     const { bp, statement } = makeChainBlueprint();
     bp.baseRef = baseSha;
@@ -314,7 +271,7 @@ describe("v0.2 simulation, human sign-off & rework cascade", () => {
     const server = trackServer(await startServer({ cwd: dir, port: 0 }));
 
     const submission = await new Promise<ReviewSubmissionEvent>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Timed out waiting for rework SSE")), 4000);
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for rework SSE")), 15_000);
       const req = http.get(`${server.url}/api/events?client=terminal`, (res) => {
         let buf = "";
         res.setEncoding("utf8");

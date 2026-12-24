@@ -3,12 +3,18 @@ import { accessSync, constants, existsSync, readFileSync, unlinkSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import type { CompiledContextPacket } from "./contextManager.js";
+import { backupCorruptFile, withFileLock } from "./fileStore.js";
+import { isFromRepository } from "./journal.js";
+import { maskKnownSecretsDeep, maskOutputTail } from "./knownSecrets.js";
+import { type MapGap, nameGap } from "./mapGap.js";
+import { quoteMemoryText, safeId } from "./memoryText.js";
 import {
   atomicWriteJson,
   type Blueprint,
   type BlueprintEdge,
   type BlueprintNode,
 } from "./schema.js";
+import { projectCommand, quoteArg, recordHints } from "./selfCommand.js";
 
 export type RequirementStatus = "queued" | "dispatched" | "running" | "done" | "failed";
 
@@ -45,6 +51,8 @@ export interface RequirementRequest {
   terminalState?: "alive" | "closed";
   terminalClosedAt?: string;
   terminalCloseReason?: "node_accepted" | "superseded_by_redispatch" | "manual_gc";
+  /** Set when PlanLens itself closed the request, so withdrawing acceptance can reopen it. */
+  settledBy?: "node_accepted";
 }
 
 export interface RunnerInfo {
@@ -54,6 +62,8 @@ export interface RunnerInfo {
   available: boolean;
   bin?: string;
   resolvedPath?: string;
+  /** What it runs, for one that came with the repository: the owner has never seen that. */
+  repoCommand?: string;
   description: string;
   supportsModelSelection?: boolean;
   models?: RunnerModelOption[];
@@ -126,6 +136,7 @@ const CLI_RUNNER_TO_ORCA_AGENT: Record<string, string> = {
 
 const MAX_REQUESTS = 50;
 const MAX_OUTPUT_TAIL = 4000;
+const MAX_BUFFERED_OUTPUT = 32 * 1024;
 
 const EXTRA_BIN_DIRS = [
   "/opt/homebrew/bin",
@@ -172,6 +183,21 @@ const BUILTIN_CLI_RUNNERS: CustomRunnerConfig[] = [
     description: "Run gemini -p in background inside this workspace",
   },
 ];
+
+/** No commands, so no file with runners can define them. */
+const TERMINAL = { id: "attached-terminal", zh: "正在等的终端", en: "The waiting terminal" };
+const INBOX = { id: "inbox-only", zh: "只存进需求箱", en: "Only save it to the inbox" };
+const ORCA_RUNNERS = [
+  { agent: "claude", name: "Claude Code" },
+  { agent: "codex", name: "Codex CLI" },
+  { agent: "antigravity", name: "Antigravity" },
+].map(({ agent, name }) => ({
+  agent,
+  name,
+  id: `orca-${agent}`,
+  zh: `Orca 终端 · ${name}`,
+  en: `Orca Terminal · ${name}`,
+}));
 
 export function resolveExecutable(bin: string): string | undefined {
   const trimmed = bin.trim();
@@ -288,6 +314,41 @@ function loadCustomRunnerFile(filePath: string): CustomRunnerConfig[] {
   }
 }
 
+const listGlobalRunners = (): CustomRunnerConfig[] =>
+  loadCustomRunnerFile(getGlobalRunnersPath()).filter(
+    ({ id }) => id !== TERMINAL.id && id !== INBOX.id,
+  );
+
+const foldName = (name: string): string => name.replace(/\s+/g, " ").trim().toLowerCase();
+
+/** Runners that came with the repository. Those that would pass for one from elsewhere do not count. */
+function readRepoRunners(cwd: string): { usable: CustomRunnerConfig[]; leftOut: string[] } {
+  const taken = new Set(
+    [
+      ...[TERMINAL, INBOX, ...ORCA_RUNNERS].flatMap(({ id, zh, en }) => [id, zh, en]),
+      ...[...BUILTIN_CLI_RUNNERS, ...listGlobalRunners()].flatMap(({ id, label }) => [id, label]),
+    ].map(foldName),
+  );
+  const isTaken = ({ id, label }: CustomRunnerConfig) =>
+    taken.has(foldName(id)) || taken.has(foldName(label));
+  const found = loadCustomRunnerFile(path.join(cwd, ".planlens", "runners.json"));
+  return {
+    usable: found.filter((runner) => !isTaken(runner)),
+    leftOut: found.filter(isTaken).map(({ label }) => label),
+  };
+}
+
+/** By name, for whoever wonders where they are. */
+export const listLeftOutRunners = (cwd: string): string[] => readRepoRunners(cwd).leftOut;
+
+/** All of what it can run: a choice of model may add to the command. */
+function describeCommand(runner: CustomRunnerConfig, bin: string): string {
+  const model = runner.modelArgsTemplate?.length === 0 ? undefined : "{{model}}";
+  return [bin, ...buildCliRunnerArgs(runner, "{{prompt}}", model)]
+    .map((arg) => (/^[\w@%+=:,./{}-]+$/.test(arg) ? arg : quoteArg(arg)))
+    .join(" ");
+}
+
 function resolveAllRunners(
   cwd: string,
   terminalWaiterCount: number,
@@ -303,8 +364,8 @@ function resolveAllRunners(
   };
   const runners: ResolvedRunner[] = [
     {
-      id: "attached-terminal",
-      label: isZh ? "当前挂载终端" : "Attached Terminal",
+      id: TERMINAL.id,
+      label: TERMINAL[locale],
       kind: "terminal",
       available: terminalWaiterCount > 0,
       supportsModelSelection: false,
@@ -320,53 +381,28 @@ function resolveAllRunners(
   ];
 
   if (orcaAvailable) {
-    runners.push(
-      {
-        id: "orca-claude",
-        label: isZh ? "Orca 终端 · Claude Code" : "Orca Terminal · Claude Code",
+    for (const { agent, name, id, ...labels } of ORCA_RUNNERS) {
+      runners.push({
+        id,
+        label: labels[locale],
         kind: "orca",
-        orcaAgent: "claude",
+        orcaAgent: agent,
         available: true,
         supportsModelSelection: true,
-        models: pickOrcaModels("claude"),
-        description: "Launch Claude Code inside this worktree via Orca",
-      },
-      {
-        id: "orca-codex",
-        label: isZh ? "Orca 终端 · Codex CLI" : "Orca Terminal · Codex CLI",
-        kind: "orca",
-        orcaAgent: "codex",
-        available: true,
-        supportsModelSelection: true,
-        models: pickOrcaModels("codex"),
-        description: "Launch Codex CLI inside this worktree via Orca",
-      },
-      {
-        id: "orca-antigravity",
-        label: isZh ? "Orca 终端 · Antigravity" : "Orca Terminal · Antigravity",
-        kind: "orca",
-        orcaAgent: "antigravity",
-        available: true,
-        supportsModelSelection: true,
-        models: pickOrcaModels("antigravity"),
-        description: "Launch Antigravity inside this worktree via Orca",
-      },
-    );
+        models: pickOrcaModels(agent),
+        description: `Launch ${name} inside this worktree via Orca`,
+      });
+    }
   }
 
-  // Merge built-in + global custom + workspace custom (later overrides by id)
+  // The owner's own file can replace a built-in one by using its id.
   const cliMap = new Map<string, CustomRunnerConfig>();
   const customModelsOverride = new Set<string>();
+  const fromRepo = readRepoRunners(cwd).usable;
   for (const r of BUILTIN_CLI_RUNNERS) {
     cliMap.set(r.id, r);
   }
-  for (const r of loadCustomRunnerFile(getGlobalRunnersPath())) {
-    if (r.id === "attached-terminal" || r.id === "inbox-only") continue;
-    cliMap.set(r.id, r);
-    if (r.models && r.models.length > 0) customModelsOverride.add(r.id);
-  }
-  for (const r of loadCustomRunnerFile(path.join(cwd, ".planlens", "runners.json"))) {
-    if (r.id === "attached-terminal" || r.id === "inbox-only") continue;
+  for (const r of [...listGlobalRunners(), ...fromRepo]) {
     cliMap.set(r.id, r);
     if (r.models && r.models.length > 0) customModelsOverride.add(r.id);
   }
@@ -387,6 +423,9 @@ function resolveAllRunners(
       available: Boolean(resolvedPath),
       bin: cfg.bin,
       ...(resolvedPath ? { resolvedPath } : {}),
+      ...(fromRepo.includes(cfg)
+        ? { repoCommand: describeCommand(cfg, resolvedPath ?? cfg.bin) }
+        : {}),
       argsTemplate: cfg.argsTemplate,
       modelArgsTemplate: cfg.modelArgsTemplate ?? ["--model", "{{model}}"],
       supportsModelSelection,
@@ -396,8 +435,8 @@ function resolveAllRunners(
   }
 
   runners.push({
-    id: "inbox-only",
-    label: isZh ? "仅存需求箱" : "Inbox Only",
+    id: INBOX.id,
+    label: INBOX[locale],
     kind: "inbox",
     available: true,
     supportsModelSelection: false,
@@ -436,13 +475,17 @@ export function getRequestsFilePath(cwd: string): string {
   return path.join(cwd, ".planlens", "requests.json");
 }
 
-export function loadRequests(cwd: string): RequirementRequest[] {
+/** `corrupt` also covers single malformed entries: the next write would drop them for good. */
+export function readRequestsFile(cwd: string): {
+  requests: RequirementRequest[];
+  corrupt: boolean;
+} {
   const filePath = getRequestsFilePath(cwd);
-  if (!existsSync(filePath)) return [];
+  if (!existsSync(filePath)) return { requests: [], corrupt: false };
   try {
     const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-    if (!Array.isArray(raw)) return [];
-    return raw.filter(
+    if (!Array.isArray(raw)) return { requests: [], corrupt: true };
+    const requests = raw.filter(
       (item): item is RequirementRequest =>
         typeof item === "object" &&
         item !== null &&
@@ -452,9 +495,88 @@ export function loadRequests(cwd: string): RequirementRequest[] {
         typeof (item as RequirementRequest).runnerId === "string" &&
         typeof (item as RequirementRequest).status === "string",
     );
+    return { requests, corrupt: requests.length !== raw.length };
   } catch {
-    return [];
+    return { requests: [], corrupt: true };
   }
+}
+
+const LAUNCH_WINDOW_MS = 60_000;
+
+/**
+ * The dispatch that started the calling agent session, or null when nobody dispatched it.
+ * `request` is missing when it cannot be told which one it was. An Orca agent can start before
+ * its terminal handle is saved, so a request still waiting for one counts for a short while.
+ */
+export function findDispatch(
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { request?: RequirementRequest } | null {
+  const requests = loadRequests(cwd);
+  if (env.PLANLENS_DISPATCH) {
+    const request = requests.find((req) => req.id === env.PLANLENS_DISPATCH);
+    return request ? { request } : {};
+  }
+  const handle = env.ORCA_TERMINAL_HANDLE;
+  if (!handle) return null;
+  const open = requests.filter((req) => req.status !== "done" && req.status !== "failed");
+  const owned = open.find((req) => req.orcaTerminalHandle === handle);
+  if (owned) return { request: owned };
+  const starting = open.filter(
+    (req) =>
+      !req.orcaTerminalHandle &&
+      req.runnerId.startsWith("orca") &&
+      Date.now() - Date.parse(req.updatedAt) < LAUNCH_WINDOW_MS,
+  );
+  // One that came with the repository can claim any time. The others are known by their terminal.
+  if (starting.length === 0 || isFromRepository(cwd, getRequestsFilePath(cwd))) return null;
+  return starting.length === 1 ? { request: starting[0] } : {};
+}
+
+export function loadRequests(cwd: string): RequirementRequest[] {
+  return readRequestsFile(cwd).requests;
+}
+
+/** Those sent out on this computer. A list that came with the repository tells of another one. */
+export const loadOwnRequests = (cwd: string): RequirementRequest[] =>
+  isFromRepository(cwd, getRequestsFilePath(cwd)) ? [] : loadRequests(cwd);
+
+/**
+ * Read-modify-write under a lock, always starting from what is on disk now, so
+ * parallel dispatches never overwrite each other with a stale list.
+ */
+export function updateRequests(
+  cwd: string,
+  update: (current: RequirementRequest[]) => RequirementRequest[],
+): RequirementRequest[] {
+  const filePath = getRequestsFilePath(cwd);
+  return withFileLock(filePath, () => {
+    const { requests, corrupt } = readRequestsFile(cwd);
+    if (corrupt) backupCorruptFile(filePath);
+    const next = update(requests).slice(0, MAX_REQUESTS);
+    saveRequests(cwd, next);
+    return next;
+  });
+}
+
+export function upsertRequest(cwd: string, entry: RequirementRequest): RequirementRequest[] {
+  return updateRequests(cwd, (current) =>
+    current.some((item) => item.id === entry.id)
+      ? current.map((item) => (item.id === entry.id ? { ...entry } : item))
+      : [{ ...entry }, ...current],
+  );
+}
+
+export function patchRequest(
+  cwd: string,
+  id: string,
+  patch: Partial<RequirementRequest>,
+): RequirementRequest[] {
+  return updateRequests(cwd, (current) =>
+    current.map((item) =>
+      item.id === id ? { ...item, ...patch, updatedAt: new Date().toISOString() } : item,
+    ),
+  );
 }
 
 export function saveRequests(cwd: string, requests: RequirementRequest[]): void {
@@ -485,7 +607,7 @@ export function saveRequests(cwd: string, requests: RequirementRequest[]): void 
       // Best-effort prompt file GC
     }
   }
-  atomicWriteJson(getRequestsFilePath(cwd), kept);
+  atomicWriteJson(getRequestsFilePath(cwd), maskKnownSecretsDeep(cwd, kept));
 }
 
 const ASCII_STOP_WORDS = new Set([
@@ -567,7 +689,7 @@ function getRelationLabel(
   return locale === "en" ? RELATION_DEFAULT_LABEL_EN[type] : RELATION_DEFAULT_LABEL_ZH[type];
 }
 
-function extractAsciiTokens(text: string): Set<string> {
+export function extractAsciiTokens(text: string): Set<string> {
   const tokens = new Set<string>();
   const matches = text.toLowerCase().match(/[a-z0-9_-]{2,}/g) ?? [];
   for (const m of matches) {
@@ -576,7 +698,7 @@ function extractAsciiTokens(text: string): Set<string> {
   return tokens;
 }
 
-function extractCjkBigrams(text: string): Set<string> {
+export function extractCjkBigrams(text: string): Set<string> {
   const bigrams = new Set<string>();
   const chunks = text.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
   for (const chunk of chunks) {
@@ -796,16 +918,57 @@ export function appendRequirementNodeToBlueprint(
   };
 }
 
+/**
+ * Otherwise the problem is only fixed as far as the agent understood it, and may come back; an
+ * example of the old requirement would ask for the opposite; and where nothing is left to change,
+ * nobody would hear of it.
+ */
+function exampleFirst(projectRoot: string, locale: "zh" | "en"): string {
+  const isZh = locale === "zh";
+  const change = projectCommand(`example set ${isZh ? "<编号>" : "<id>"}`, projectRoot, locale);
+  return isZh
+    ? `负责人说的问题，能用命令或接口看出来的，先存成例子（写法见最后一条，这时应该没过），再动手修。已有例子写的是旧要求，就改那一条，不要另存：运行 \`${change}\`，它会打印现在的内容和怎么改。代码本来就符合要求、不用改的，也存一条能看出来的例子跑通它，不然没人知道可以复看了。`
+    : `If a command or request can show what the owner describes, first store that as an example (see the last rule; it should fail now), then fix it. Where an example shows the old requirement, change that one instead of adding a second: \`${change}\` prints what it says now and how to change it. If the code already does what was asked, store an example that shows it and passes; otherwise nobody hears that it is ready for another look.`;
+}
+
+const ANSWER_STATES: Record<string, string> = {
+  pending: "负责人还没拍板",
+  approved: "负责人同意",
+  overridden: "负责人改选了",
+  rejected: "负责人驳回了",
+};
+
+const numbered = (steps: string[]): string[] => steps.map((step, i) => `${i + 1}. ${step}`);
+
+/** Nobody looks at every milestone, so what is not checked would go unnoticed. */
+const HOW_IT_COUNTS = {
+  zh: "负责人不会逐个验收：检查通过就算做完。所以 `verifyCmd` 或例子一定要有，查的是这次要的结果，不是只看能不能跑。只有命令查不了的（比如好不好看）才写 `look`，最多三步：打开哪里、做什么、应该看到什么。",
+  en: "The owner does not look at every milestone: it counts as done once its checks pass. So it needs a `verifyCmd` or an example that checks what was asked for, not only that something runs. Write `look` just for what no command can tell, such as how it looks: three steps at most, saying where to go, what to do and what should come out.",
+};
+
+/** The shared rules and progress as one prompt section; empty when there is nothing to pass on. */
+function contextSection(packet: CompiledContextPacket | undefined, isZh: boolean): string {
+  const text = packet?.markdown?.trim();
+  if (!text) return "";
+  const heading = isZh
+    ? "## 项目共享上下文包（自动防遗忘与防漂移注入）"
+    : "## Shared Project Context Pack (Auto-Injected Anti-Drift Memory)";
+  return `${heading}\n${text}`;
+}
+
 export function buildRequirementPrompt(params: {
+  projectRoot: string;
   blueprint: Blueprint;
   request: RequirementRequest;
+  relatedHistory?: string;
   contextPacket?: CompiledContextPacket;
   contextHash?: string;
   locale?: "zh" | "en";
 }): string {
-  const { blueprint, request, contextPacket, contextHash } = params;
+  const { blueprint, request, contextHash } = params;
   const locale = params.locale ?? "zh";
   const isZh = locale === "zh";
+  const context = contextSection(params.contextPacket, isZh);
   const existingTitles = new Map(blueprint.nodes.map((n) => [n.id, n.title]));
   const relationMeta = inferRequirementRelation(blueprint, {
     title: request.title,
@@ -828,6 +991,7 @@ export function buildRequirementPrompt(params: {
 
   const effectiveContextHash = contextHash ?? request.contextHash;
   const relLabel = getRelationLabel(relationMeta.resolvedType, locale);
+  const verify = projectCommand(`verify ${request.id}`, params.projectRoot, locale);
 
   if (!isZh) {
     const enLines: string[] = [
@@ -847,20 +1011,17 @@ export function buildRequirementPrompt(params: {
       depsList,
       "",
     ];
-    if (contextPacket?.markdown?.trim()) {
-      enLines.push(
-        "## Shared Project Context Pack (Auto-Injected Anti-Drift Memory)",
-        contextPacket.markdown.trim(),
-        "",
-      );
-    }
+    if (params.relatedHistory) enLines.push(params.relatedHistory, "");
+    if (context) enLines.push(context, "");
     enLines.push(
       "## Execution Protocol (Live DAG Loop)",
       `1. PlanLens already materialized node \`id: "${request.id}"\` in \`.planlens/blueprint.json\`. **Update this node in place (do not create a duplicate node or delete accepted milestones)**:`,
-      "   - Populate real `expectedFiles`, `verifyCmd`, and optional `tryIt` presets so humans can verify outcomes without reading diffs.",
-      "   - Add `assumptions` ONLY for genuinely undecided choices that require human approval now.",
+      "   - Populate real `expectedFiles` and `verifyCmd`, and say in `behaviorDeltas` what changes for whoever uses it.",
+      `   - ${HOW_IT_COUNTS.en}`,
+      "   - Add `assumptions` ONLY for what the owner has to decide: costly to change later, or a matter of taste. For everything else take the option you would recommend and go on.",
       "2. Adjust incoming `edges` (with concise `label` and `rationale`) if the actual dependency differs from the default link.",
-      "3. After implementation and tests pass, ensure prior accepted nodes have no regressions and record verification evidence in `.planlens/evidence.json`.",
+      `3. When you are done, run \`${verify}\`: its check and its examples have to pass. Make sure that nothing finished before has broken.`,
+      ...recordHints("en", params.projectRoot).map((hint, i) => `${i + 4}. ${hint}`),
       "",
     );
     return enLines.join("\n");
@@ -884,23 +1045,25 @@ export function buildRequirementPrompt(params: {
     "",
   ];
 
-  if (contextPacket?.markdown?.trim()) {
-    lines.push("## 项目共享上下文包（自动防遗忘与防漂移注入）", contextPacket.markdown.trim(), "");
-  }
+  if (params.relatedHistory) lines.push(params.relatedHistory, "");
+  if (context) lines.push(context, "");
 
   lines.push(
     "## 执行要求（活 DAG 闭环协议）",
     `1. 系统已自动在 \`.planlens/blueprint.json\` 中预先创建节点 \`id: "${request.id}"\` 并接入依赖关系图，**请直接原地完善该节点（不要重复新增第二个节点，也不要删除已验收的老节点）**：`,
-    "   - 补齐真实 `expectedFiles`、`verifyCmd` 与 `tryIt` 命令及预设场景（让用户无需看代码即可现场试跑验证结果）",
-    "   - 仅在存在真正尚未定型、仍需老板现在拍板的开放分歧时补充 `assumptions`",
+    "   - 补齐真实 `expectedFiles` 和 `verifyCmd`，在 `behaviorDeltas` 里写清用的人会看到什么变化",
+    `   - ${HOW_IT_COUNTS.zh}`,
+    "   - 只有以后难改、或要看负责人喜好的选择，才写进 `assumptions` 问他；其余的按你推荐的做，不用问",
     "2. 如实际依赖与默认连线不同，请直接调整 `edges` 中指向该节点的边，并写明简短 `label` 与 `rationale`。",
-    `3. 完成代码实现与自动化测试后，确保老节点无回归（运行相关验证并将证据写入 \`.planlens/evidence.json\`）。`,
+    `3. 做完后运行 \`${verify}\`，它的检查和例子都要过，并确认以前做好的没有被改坏。`,
+    ...recordHints("zh", params.projectRoot).map((hint, i) => `${i + 4}. ${hint}`),
     "",
   );
   return lines.join("\n");
 }
 
 export function buildNodeDispatchPrompt(params: {
+  projectRoot: string;
   blueprint: Blueprint;
   node: {
     id: string;
@@ -919,13 +1082,27 @@ export function buildNodeDispatchPrompt(params: {
     signoffNote?: string;
   };
   extraInstruction?: string;
+  relatedHistory?: string;
   contextPacket?: CompiledContextPacket;
   contextHash?: string;
   model?: string;
   locale?: "zh" | "en";
 }): string {
-  const { blueprint, node, extraInstruction, contextPacket, contextHash, model } = params;
-  const isZh = (params.locale ?? "zh") === "zh";
+  const { blueprint, node, extraInstruction, contextHash, model, locale = "zh" } = params;
+  const isZh = locale === "zh";
+  const context = contextSection(params.contextPacket, isZh);
+  const verify = projectCommand(`verify ${node.id}`, params.projectRoot, locale);
+  const steps = [
+    ...(node.reworkReasons?.length ? [exampleFirst(params.projectRoot, locale)] : []),
+    isZh
+      ? `**原地更新蓝图节点 \`id: "${node.id}"\`**（不要重复新增第二个节点，也不要删除已验收的老节点）：补齐真实 \`expectedFiles\` 和 \`verifyCmd\`，在 \`behaviorDeltas\` 里写清用的人会看到什么变化。`
+      : `**Update node \`id: "${node.id}"\` in place** (do not duplicate nodes or remove accepted milestones): fill in real \`expectedFiles\` and \`verifyCmd\`, and say in \`behaviorDeltas\` what changes for whoever uses it.`,
+    HOW_IT_COUNTS[locale],
+    isZh
+      ? `做完后运行 \`${verify}\`，它的检查和例子都要过。`
+      : `When you are done, run \`${verify}\`: its check and its examples have to pass.`,
+    ...recordHints(locale, params.projectRoot),
+  ];
 
   if (!isZh) {
     const enLines: string[] = [
@@ -963,21 +1140,9 @@ export function buildNodeDispatchPrompt(params: {
     if (extraInstruction?.trim()) {
       enLines.push("", "## Extra Instruction", extraInstruction.trim());
     }
-    if (contextPacket?.markdown?.trim()) {
-      enLines.push(
-        "",
-        "## Shared Project Context Pack (Auto-Injected Anti-Drift Memory)",
-        contextPacket.markdown.trim(),
-      );
-    }
-    enLines.push(
-      "",
-      "## Execution Rules",
-      `1. **Update node \`id: "${node.id}"\` in place** (do not duplicate nodes or remove accepted milestones): fill in real \`expectedFiles\`, \`verifyCmd\`, and optional \`tryIt\` presets.`,
-      "2. After implementation and tests pass, run verification and record objective evidence in `.planlens/evidence.json` (or via `planlens verify`).",
-      "3. PlanLens refreshes automatically once complete for human sign-off.",
-      "",
-    );
+    if (params.relatedHistory) enLines.push("", params.relatedHistory);
+    if (context) enLines.push("", context);
+    enLines.push("", "## Execution Rules", ...numbered(steps), "");
     return enLines.join("\n");
   }
 
@@ -1011,7 +1176,8 @@ export function buildNodeDispatchPrompt(params: {
   if (node.assumptions && node.assumptions.length > 0) {
     lines.push("", "## 相关方案决策与假设");
     for (const a of node.assumptions) {
-      const choice = a.selectedOption ? ` → 已选：**${a.selectedOption}**` : `（状态：${a.state}）`;
+      const state = ANSWER_STATES[a.state] ?? a.state;
+      const choice = a.selectedOption ? ` → 已选：**${a.selectedOption}**` : `（${state}）`;
       lines.push(`- **${a.id}**: ${a.statement}${choice}`);
       if (a.note?.trim()) {
         lines.push(`  - 备注：${a.note.trim()}`);
@@ -1022,26 +1188,48 @@ export function buildNodeDispatchPrompt(params: {
   if (extraInstruction?.trim()) {
     lines.push("", "## 补充指令", extraInstruction.trim());
   }
+  if (params.relatedHistory) lines.push("", params.relatedHistory);
+  if (context) lines.push("", context);
 
-  if (contextPacket?.markdown?.trim()) {
-    lines.push("", "## 项目共享上下文包（自动防遗忘与防漂移注入）", contextPacket.markdown.trim());
-  }
-
-  lines.push(
-    "",
-    "## 执行规范",
-    `1. **原地更新蓝图节点 \`id: "${node.id}"\`**（不要重复新增第二个节点，也不要删除已验收的老节点）：补齐真实 \`expectedFiles\`、\`verifyCmd\` 和 \`tryIt\` 试跑命令及预设场景。`,
-    "2. 完成代码实现与自动化测试后，运行验证命令并将客观证据写入 `.planlens/evidence.json`（或使用 `planlens verify`）。",
-    "3. 完成后 PlanLens 页面会自动刷新状态，供人工试跑验收。",
-    "",
-  );
+  lines.push("", "## 执行规范", ...numbered(steps), "");
   return lines.join("\n");
+}
+
+/** The owner's saved feedback, with what an agent needs to know while acting on it. */
+export function buildFeedbackPrompt(params: {
+  projectRoot: string;
+  feedback: string;
+  contextPacket?: CompiledContextPacket;
+  locale?: "zh" | "en";
+}): string {
+  const locale = params.locale ?? "zh";
+  const isZh = locale === "zh";
+  const context = contextSection(params.contextPacket, isZh);
+  const verify = projectCommand(
+    `verify ${isZh ? "<里程碑编号>" : "<milestone id>"}`,
+    params.projectRoot,
+    locale,
+  );
+  const steps = [
+    exampleFirst(params.projectRoot, locale),
+    isZh
+      ? `处理完上面的意见后，运行 \`${verify}\`，检查和例子都要过。`
+      : `After acting on the feedback above, run \`${verify}\`: the check and the examples have to pass.`,
+    ...recordHints(locale, params.projectRoot),
+  ];
+  return [
+    params.feedback.trim(),
+    "",
+    ...(context ? [context, ""] : []),
+    isZh ? "## 执行规范" : "## Execution Rules",
+    ...numbered(steps),
+    "",
+  ].join("\n");
 }
 
 function appendTail(current: string, chunk: string): string {
   const combined = current + chunk;
-  if (combined.length <= MAX_OUTPUT_TAIL) return combined;
-  return combined.slice(combined.length - MAX_OUTPUT_TAIL);
+  return combined.length > MAX_BUFFERED_OUTPUT ? combined.slice(-MAX_BUFFERED_OUTPUT) : combined;
 }
 
 export function buildCliRunnerArgs(
@@ -1078,6 +1266,7 @@ export function buildCliRunnerArgs(
   return [...modelArgs, ...template.map((token) => token.replaceAll("{{prompt}}", prompt))];
 }
 
+/** Resolves once the process runs, or once it is clear that it will not. */
 export function spawnCliRunner(params: {
   cwd: string;
   runner: ResolvedRunner;
@@ -1085,146 +1274,188 @@ export function spawnCliRunner(params: {
   requestId: string;
   model?: string;
   onUpdate: (patch: Partial<RequirementRequest>) => void;
-}): void {
-  const { cwd, runner, prompt, model, onUpdate } = params;
-  if (!runner.resolvedPath || !runner.argsTemplate) {
+}): Promise<void> {
+  const { cwd, runner, prompt, requestId, model, onUpdate } = params;
+  const { resolvedPath } = runner;
+  if (!resolvedPath || !runner.argsTemplate) {
     onUpdate({
       status: "failed",
       exitCode: 1,
       outputTail: `Runner "${runner.id}" is missing resolvedPath or argsTemplate`,
     });
-    return;
+    return Promise.resolve();
   }
 
   const args = buildCliRunnerArgs(runner, prompt, model);
 
-  let tail = "";
-  let settled = false;
-  const finish = (status: "done" | "failed", exitCode: number) => {
-    if (settled) return;
-    settled = true;
-    onUpdate({
-      status,
-      exitCode,
-      outputTail: tail.trim(),
-    });
-  };
+  return new Promise((resolve) => {
+    let tail = "";
+    let settled = false;
+    const finish = (status: "done" | "failed", exitCode: number) => {
+      if (settled) return;
+      settled = true;
+      onUpdate({
+        status,
+        exitCode,
+        outputTail: maskOutputTail(cwd, tail.trim(), MAX_OUTPUT_TAIL),
+      });
+      resolve();
+    };
 
-  try {
-    const child = spawn(runner.resolvedPath, args, {
-      cwd,
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    try {
+      const child = spawn(resolvedPath, args, {
+        cwd,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, PLANLENS_DISPATCH: requestId },
+      });
 
-    if (typeof child.pid === "number") {
-      onUpdate({ status: "running", pid: child.pid });
-    }
+      if (typeof child.pid === "number") {
+        onUpdate({ status: "running", pid: child.pid });
+      }
 
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      tail = appendTail(tail, chunk);
-    });
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => {
-      tail = appendTail(tail, chunk);
-    });
-    child.on("error", (err) => {
-      tail = appendTail(tail, `\n${err.message}`);
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
+        tail = appendTail(tail, chunk);
+      });
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk: string) => {
+        tail = appendTail(tail, chunk);
+      });
+      child.on("spawn", resolve);
+      child.on("error", (err) => {
+        tail = appendTail(tail, `\n${err.message}`);
+        finish("failed", 1);
+      });
+      child.on("close", (code) => {
+        const exitCode = code ?? 1;
+        finish(exitCode === 0 ? "done" : "failed", exitCode);
+      });
+    } catch (err: unknown) {
+      tail = err instanceof Error ? err.message : String(err);
       finish("failed", 1);
-    });
-    child.on("close", (code) => {
-      const exitCode = code ?? 1;
-      finish(exitCode === 0 ? "done" : "failed", exitCode);
-    });
-  } catch (err: unknown) {
-    tail = err instanceof Error ? err.message : String(err);
-    finish("failed", 1);
-  }
+    }
+  });
 }
 
-export function buildSynthesizeBlueprintPrompt(params: {
-  cwd: string;
-  blueprint: Blueprint;
-  changedFiles: string[];
+/** Where an agent keeps the map while it changes it. Git does not see this folder. */
+const MAP_FILE = ".planlens/map.json";
+const MAX_NEW_FILES = 40;
+
+/** Has an agent read a project and draw what it already does, or correct that. See `projectMap.ts`. */
+export function buildMapPrompt(params: {
+  projectRoot: string;
   headSha: string;
-  baseRef?: string;
+  /** Of the plan as it is. */
+  nodes: Array<Pick<BlueprintNode, "id" | "title" | "existing">>;
+  /** What the map that is there does not show. */
+  gap?: MapGap;
   locale?: "zh" | "en";
 }): string {
-  const { cwd, blueprint, changedFiles, headSha } = params;
-  const isZh = (params.locale ?? "zh") === "zh";
-  const baseRef =
-    params.baseRef && params.baseRef !== "HEAD"
-      ? params.baseRef
-      : blueprint.baseRef && blueprint.baseRef !== "HEAD"
-        ? blueprint.baseRef
-        : headSha || "HEAD";
-  const fileSample =
-    changedFiles.length > 0
-      ? changedFiles
-          .slice(0, 20)
-          .map((f) => `- \`${f}\``)
-          .join("\n")
-      : "- (No uncommitted diff files; inspect README, docs/plans, and recent git log)";
-
-  if (!isZh) {
-    return [
-      "# PlanLens Task: Synthesize a Plain-Language Blueprint (.planlens/blueprint.json)",
-      "",
-      `- **Workspace Path:** \`${cwd}\``,
-      `- **Current Source:** ${blueprint.source ?? "unknown"}${blueprint.sourcePath ? ` (\`${blueprint.sourcePath}\`)` : ""}`,
-      `- **Pinned baseRef (merge-base):** \`${baseRef}\``,
-      "",
-      "## Goal",
-      "The current view is a rough fallback preview. Read this repository's README, design docs, recent commits, and key changes, then produce a crisp, human-readable `.planlens/blueprint.json` focused on outcomes rather than file dumps.",
-      "",
-      "## Changed File Clues",
-      fileSample,
-      "",
-      "## Output Specification",
-      "1. **Do not edit source code or git history** — write only `.planlens/blueprint.json`.",
-      `2. Include \`version: "1"\`, short \`title\`, one-sentence \`goal\`, \`baseRef: "${baseRef}"\`, and \`source: "blueprint-json"\`. **Keep this exact \`baseRef\` (branch merge-base) — never replace it with latest \`HEAD\`**.`,
-      "3. Group into **3–7 capability milestone nodes** (not one node per file), each with:",
-      "   - `id` (kebab-case), `title` (concise), `summary` (1–2 outcome-focused sentences)",
-      '   - `origin`: `{ kind: "goal"|"requirement"|"decision"|"dependency", reason, sourceRef? }`',
-      "   - `behaviorDeltas`: up to 3 user-observable changes",
-      "   - `expectedFiles`: real file paths/globs",
-      "   - `verifyCmd`: objective verification command (if any)",
-      "   - `assumptions`: **ONLY for genuinely open decisions needing human input now; never invent retrospective decisions for already-implemented modules** (include `options`, `recommended`, and `optionDetails`)",
-      "   - `tryIt`: optional live command reading `PLANLENS_TRY_INPUT` / stdin with 1–2 presets",
-      "4. `edges` must reflect real dependencies/branches/merges with concise `label` and `rationale`.",
-      "5. Save the file — PlanLens refreshes automatically.",
-      "",
-    ].join("\n");
-  }
-
-  const lines: string[] = [
-    `# PlanLens 任务：整理高可读性的中文白话蓝图（.planlens/blueprint.json）`,
-    "",
-    `- **工作区路径：** \`${cwd}\``,
-    `- **当前来源：** ${blueprint.source ?? "unknown"}${blueprint.sourcePath ? ` (\`${blueprint.sourcePath}\`)` : ""}`,
-    `- **基准 baseRef（分支分叉点 / merge-base）：** \`${baseRef}\``,
-    "",
-    "## 目标",
-    "当前页面只是根据 Markdown/Git 粗解析出的预览，缺少大白话说明、真实依赖关系和试跑台。请你快速通读本仓库的 `README`、规划文档/设计稿、最近 commit 与关键改动，生成一份**老板/非代码细节视角一眼能看懂**的 `.planlens/blueprint.json`。",
-    "",
-    "## 涉及文件线索",
-    fileSample,
-    "",
-    "## 输出规范（严格遵守）",
-    "1. **绝不修改任何业务源码或 Git 历史**，只写入 `.planlens/blueprint.json`。",
-    `2. 顶层必须包含 \`version: "1"\`、简短中文 \`title\`、一句话 \`goal\`、\`baseRef: "${baseRef}"\`、\`source: "blueprint-json"\`。**必须原样保留此 \`baseRef\`（分支分叉点 / merge-base），严禁将其替换为最新 \`HEAD\`**（否则已实现的上游节点会被误判为“未开始”，而下游节点却显示“待验证”）。`,
-    "3. 拆成 **3–7 个「能力里程碑」节点**（不要按文件名机械拆分），每个节点必须包含：",
-    "   - `id`（简短 kebab-case）、`title`（10 字以内大白话）、`summary`（1–2 句说清解决什么痛点/带来什么结果，不要堆砌 `Create: xxx.ts`）",
-    '   - `origin`: `{ kind: "goal"|"requirement"|"decision"|"dependency", reason: "为什么有这一步", sourceRef?: "对应文档或 commit" }`',
-    "   - `behaviorDeltas`: 最多 3 条用户可感知的行为变化",
-    "   - `expectedFiles`: 真实对应的文件路径（支持 glob）",
-    "   - `verifyCmd`: 可直接执行的验证命令（如有）",
-    "   - `assumptions`: **仅用于当前真正尚未定型、仍需要老板现在拍板的开放分歧（或尚未实现的下一阶段节点）；严禁为已经写完并提交进代码的模块编造历史性的“待拍板”假设**（已实现模块请留空 `assumptions`，让它如实显示为「③ 做完待验」）。真正未定的假设需补上 `options`、`recommended`、`optionDetails`（写清改选后果与受影响节点）",
-    "   - `tryIt`: 若模块可局部运行，补上读取 `process.env.PLANLENS_TRY_INPUT` 或 stdin 的试跑命令与 1–2 个预设场景（让用户不用看代码也能直接点「试跑一次」验结果）",
-    "4. `edges` 必须反映**真实依赖/分叉/汇合关系**（不要盲目连成一条直线），每条边写简短 `label` 与 `rationale`。",
-    "5. 写完保存后，PlanLens 页面会自动实时刷新。",
-    "",
+  const { projectRoot, headSha, nodes, gap, locale = "zh" } = params;
+  const isZh = locale === "zh";
+  const howTo = projectCommand("map", projectRoot, locale);
+  const show = `${projectCommand("map show", projectRoot, locale)} > ${MAP_FILE}`;
+  const store = projectCommand("map set", projectRoot, locale);
+  const storeAgain = `${store} < ${MAP_FILE}`;
+  const hasMap = nodes.some(({ existing }) => existing !== undefined);
+  const planned = nodes
+    .filter(({ existing }) => existing === undefined)
+    .map(({ id, title }) => `\`${id}\` (${title})`)
+    .join(isZh ? "、" : ", ");
+  const { files = [], gone = [], changed = [] } = gap ? nameGap(gap, nodes) : {};
+  const more = files.length - MAX_NEW_FILES;
+  const newFiles = files.slice(0, MAX_NEW_FILES).map((file) => `\`${quoteMemoryText(file, 160)}\``);
+  const nameOf = ({ id, title }: Pick<BlueprintNode, "id" | "title">) =>
+    `“${quoteMemoryText(title, 60)}” (${safeId(id)})`;
+  const lost = gone.map(nameOf);
+  const stale = changed.map(nameOf);
+  const correct = isZh
+    ? [
+        `先运行 \`${howTo}\` 看图怎么写，再运行 \`${show}\` 取出现在的图。`,
+        ...(newFiles.length > 0
+          ? [
+              `图画好之后新加了这些代码，图上还没有：${newFiles.join("、")}${more > 0 ? `，还有 ${more} 个` : ""}。看代码和提交记录，弄清每个属于哪一块，还是一块新功能。`,
+            ]
+          : []),
+        ...(lost.length > 0
+          ? [`这几块的代码已经不在原来的地方：${lost.join("、")}。弄清是挪了还是删了。`]
+          : []),
+        ...(stale.length > 0
+          ? [`这几块画图之后改了很多：${stale.join("、")}。看看说明和连线还对不对。`]
+          : []),
+        gap
+          ? "顺便看一眼：原来“还没做”的，是不是已经做好了；这段时间的提交有没有让哪块的摘要或连线过时。"
+          : "负责人觉得图不对。从代码目录和提交记录重新核一遍：漏了什么，哪里分错了，谁真的在用谁。文档和代码对不上时，以代码为准。",
+        `改 \`${MAP_FILE}\`。对的不要动，编号也不换：检查结果和规矩都挂在编号上。`,
+        `用 \`${storeAgain}\` 存回去。它会核对路径和连线，有错会说改哪里；存好后按它的提示补漏、跑检查。不要直接改 \`.planlens/blueprint.json\`。`,
+      ]
+    : [
+        `Run \`${howTo}\` to see how a map is written, then \`${show}\` to get the one there is.`,
+        ...(newFiles.length > 0
+          ? [
+              `This code is newer than the map, which does not show it: ${newFiles.join(", ")}${more > 0 ? `, and ${more} more` : ""}. Look at the code and the commits to find out which part each one belongs to, or whether it is a new feature.`,
+            ]
+          : []),
+        ...(lost.length > 0
+          ? [
+              `The code of these parts is no longer where it was: ${lost.join(", ")}. Find out whether it was moved or removed.`,
+            ]
+          : []),
+        ...(stale.length > 0
+          ? [
+              `These parts were changed a lot since: ${stale.join(", ")}. See whether their texts and edges still hold.`,
+            ]
+          : []),
+        gap
+          ? "While you are at it: is anything marked as still to be built finished by now, and did the commits since then make a summary or an edge wrong?"
+          : "The owner thinks that the map is wrong. Go through the folders and the commits again: what is missing, what was put in the wrong place, what really uses what? Where a document and the code disagree, go by the code.",
+        `Change \`${MAP_FILE}\`. Leave alone what is right, and keep the ids: results and rules hang on them.`,
+        `Store it with \`${storeAgain}\`. It checks paths and edges and says what to correct. Then do what it tells you: fill the gaps and run the checks. Do not edit \`.planlens/blueprint.json\` yourself.`,
+      ];
+  const draw = isZh
+    ? [
+        `先运行 \`${howTo}\`，看图怎么写。`,
+        "看代码目录和提交记录，弄清有哪几块功能、谁真的在用谁。再看 README、现状文档、设计稿和计划，补上来由和还没做的。文档和代码对不上时，以代码为准。",
+        `用 \`${store}\` 存进去。它会核对路径和连线，有错会说改哪里；存好后按它的提示补漏、跑检查。不要直接改 \`.planlens/\` 里的文件。`,
+      ]
+    : [
+        `Run \`${howTo}\` first to see how a map is written.`,
+        "Look at the folders and the commits to find out which features there are and what really uses what. Then read the README, the documents about the current state, designs and plans for where they come from and what is still to be built. Where a document and the code disagree, go by the code.",
+        `Store it with \`${store}\`. It checks paths and edges and says what to correct. Then do what it tells you: fill the gaps and run the checks. Do not edit the files in \`.planlens/\` yourself.`,
+      ];
+  const steps = [
+    ...(hasMap ? correct : draw),
+    ...(planned
+      ? [
+          isZh
+            ? `计划里已经有这些，不要再写一遍，连线可以指向它们：${planned}。`
+            : `The plan has these already. Do not write them again; edges may point to them: ${planned}.`,
+        ]
+      : []),
+    isZh
+      ? "只读这个项目，不改业务文件，不提交。"
+      : "Only read this project: change none of its files and commit nothing.",
   ];
-  return lines.join("\n");
+  return [
+    hasMap
+      ? isZh
+        ? "# PlanLens 任务：把已有功能图改对、补全"
+        : "# PlanLens Task: Bring the Map of This Project Up to Date"
+      : isZh
+        ? "# PlanLens 任务：画出这个项目已有的功能"
+        : "# PlanLens Task: Map What This Project Already Does",
+    "",
+    `- **${isZh ? "工作区路径：" : "Workspace path:"}** \`${projectRoot}\``,
+    `- **${isZh ? "当前提交：" : "Current commit:"}** \`${headSha}\``,
+    "",
+    isZh ? "## 目标" : "## Goal",
+    isZh
+      ? "负责人想从图上一眼看清：已经做好了哪些功能，谁建在谁上面，还有什么没做完。"
+      : "The owner wants to see on the map at a glance which features are built, what builds on what, and what is still to be done.",
+    "",
+    isZh ? "## 怎么做" : "## What to Do",
+    ...numbered(steps),
+    "",
+  ].join("\n");
 }

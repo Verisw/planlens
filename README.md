@@ -1,226 +1,263 @@
 <div align="center">
 
+<img src="docs/assets/logo.svg" alt="" width="112" />
+
 # PlanLens
 
-**Local-only blueprint visualizer, objective verification & long-horizon context workbench for AI coding agents.**
+**The local console for the rules and guardrails of a long project**
 
-Turn sprawling AI plans and black-box diffs into an interactive dependency graph, explicit human decision cards, live outcome verification, folded iteration capsules, and deterministic 4-tier anti-drift context — running strictly on `127.0.0.1` with **zero runtime dependencies** and **no required third-party terminal**.
+Keep writing code with Claude Code, Codex and other AI tools in your terminal. PlanLens watches four things for you:<br />
+whether every AI has got the rules you gave, whether finished work still works, who is doing what right now, and whether something waits for you.<br />
+A glance at the menu bar or at the page tells you in five seconds.
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
 [![Node >= 18](https://img.shields.io/badge/node-%3E%3D18-18181b?style=flat-square)](https://nodejs.org/)
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-16a34a?style=flat-square)](package.json)
-[![Local-Only](https://img.shields.io/badge/bind-127.0.0.1%20only-2563eb?style=flat-square)](#security-guarantees)
+[![Local-Only](https://img.shields.io/badge/bind-127.0.0.1%20only-2563eb?style=flat-square)](#security)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-52525b?style=flat-square)](LICENSE)
 
 <br />
 
-<img src="docs/assets/workbench-dag-en.png" alt="PlanLens Obsidian Studio dark mode — Interactive DAG and Node Inspector" width="100%" />
+<img src="docs/assets/home-en.png" alt="The PlanLens home page: whether something is broken, then what needs you" width="100%" />
 
 </div>
 
 ---
 
-## Why PlanLens?
+## What It Solves
 
-When you work with AI coding agents across long sessions or multiple parallel tasks, code lands fast — **but human comprehension falls behind**:
+| Trouble in long projects                                   | What PlanLens does                                                                                                                                                                                          |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The next session has forgotten what you asked for          | Your standing requests become **rules** and reach the AI at the start of every session                                                                                                                      |
+| What was fixed today breaks again next week                | A bug fix leaves an **example** behind: run it like this, this should come out. It runs again whenever the code changes, turns red when it breaks and says what differs                                     |
+| Several AIs work at once and you cannot tell who does what | Everything **in work** hangs below the part of the map it belongs to: what it is, on which branch and when it was last touched. Open the part to see the steps so far                                       |
+| You no longer know how things stand                        | The **home page** says first whether something is broken, then what needs you. On a Mac you need not even open it: a light in the menu bar tells. What the program can find out itself, it does not ask you |
+| You take over a project and cannot see what it does        | An AI reads the code and maps **what is built** and what builds on what, so that you see at once which part breaks later                                                                                    |
+| A new session has to find its way around the project       | Every session starts with one page: the parts, what builds on what and where the code is. The places are checked right then, and what was changed since the map was drawn says so                           |
+| The AI keeps trying what already failed                    | An abandoned approach is kept with its reason as a **dead end**, and later sessions are warned                                                                                                              |
 
-| Before (wall-of-text plans & blind diffs)                  | After (`planlens`)                                                                                                                                                             |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 500-line Markdown plans bury critical choices inside prose | **Interactive DAG** with plain-language summaries, origins, causal lineage & concrete I/O examples                                                                             |
-| Implicit agent assumptions silently ship as bugs           | **Structured decision cards** (`low` / `medium` / `high` risk) with options, impact preview & 1-click `Approve` / `Override` / `Reject`                                        |
-| Agent claims _"all tests pass, done!"_ without proof       | **Objective reality check**: Git diff tracking, `evidence.json` test runs, auto-reverify healing & diff-added-line honesty scanner (`TODO` / `mock` / `stub`)                  |
-| Unplanned file edits slip past review unnoticed            | **Explainable scope drift**: shows what commit/change caused each unplanned file, why it changed & smart target-node assignment                                                |
-| Long projects suffer from context rot & repeated mistakes  | **Deterministic 4-tier context engine**: path-scoped invariants, warm 1-line sealed iterations, cold archives (`.planlens/iterations/iter-N.md`) & 45% Tier-1 budget guardrail |
-| Endless tabs and manual copy-paste back to agent terminals | **Live two-way loop**: approve/request changes in the browser and stream feedback straight back to your terminal (`planlens wait`) or dispatch to any CLI runner               |
-
----
-
-## Full 6-Stage Development Lifecycle
-
-PlanLens is not just a plan viewer — you can drive an entire project lifecycle from one local cockpit:
-
-```mermaid
-flowchart LR
-  A["1. Decide\n(assumptions & options)"] --> B["2. Dispatch\n(any AI CLI or terminal)"]
-  B --> C["3. Build & Track\n(live DAG + file edits)"]
-  C --> D["4. Verify\n(auto-reverify + Try-It)"]
-  D --> E["5. Sign-off\n(accept / rework cascade)"]
-  E --> F["6. Deliver & Fold\n(local commit + iter-N capsule)"]
-  F -.->|"cross-iteration edges\n& settled cold archive"| A
-```
-
-- **Auto-reverify healing:** When an already-accepted node's exclusive code changes and a `verifyCmd` is configured, PlanLens re-runs verification in the background. Passing checks automatically keep the node `Accepted` — zero pointless re-approval clicks. Only failures or honesty warnings bring it back to your attention.
-- **Iteration delivery folding:** Completing a local commit (via **Delivery** or clicking **Seal accepted**) folds finished milestones into a single **Delivered Iteration Capsule** while keeping cross-iteration causal arrows pointing into your next round of requirements.
+No documents to write first, no tasks to set up, and the `AGENTS.md` and `CLAUDE.md` you have stay as they are. All data stays on your computer. PlanLens calls no model itself and has no runtime dependencies.
 
 ---
 
-## Visual Tour
-
-### Dual Studio Themes (Obsidian Dark & Paper Light)
-
-<p align="center">
-  <img src="docs/assets/workbench-light-en.png" alt="PlanLens Paper Light Studio theme" width="100%" />
-</p>
-
-### Iteration Folding & Cross-Iteration Lineage
-
-Delivered milestones fold cleanly into compact emerald capsules with commit hashes and expand on demand, preserving exact upstream dependencies into Iteration 2+.
-
-<p align="center">
-  <img src="docs/assets/iteration-folding-en.png" alt="PlanLens Iteration Folding — Iteration 1 capsule connected to Iteration 2" width="100%" />
-</p>
-
-### 4-Tier Context & Anti-Drift Center
-
-Zero extra LLM tokens: deterministic path-scoped rules, locked ADR ledger with one-click promote-to-rule, `Context-Rev` stamping, and a 100-point consistency health audit.
-
-<p align="center">
-  <img src="docs/assets/context-center-en.png" alt="PlanLens Context & Anti-Drift Center with global and path-scoped invariants" width="100%" />
-</p>
-
----
-
-## 3-Second Quickstart (No Git Required)
+## Try It in 3 Seconds (No Git Needed)
 
 ```bash
-# Run directly from source
 git clone https://github.com/Verisw/planlens.git
 cd planlens
 npm install && npm run build
 node dist/cli.js --demo
 ```
 
-Opens an interactive bilingual demo workbench at `http://127.0.0.1:4310/` with **zero disk writes** and **no Git repository required**. Toggle **`EN`** / **`中文`** anytime in the top bar (or append `?lang=en` / `?lang=zh`).
+This opens a demo project at `http://127.0.0.1:4310/` and writes no files. You can switch between English and Chinese at the top.
 
----
-
-## Standalone First — Works With Any Terminal & AI Agent
-
-**PlanLens does NOT require Orca or any proprietary desktop app.** Every core feature runs standalone in any local Git repository or folder:
-
-| Agent / Environment               | How It Connects                                        | Capabilities                                                                                                                                                |
-| --------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Claude Code**                   | `planlens hook install --target claude`                | Passive `PostToolUse` evidence capture + blocking `PreToolUse(ExitPlanMode)` approval gate + `claude -p` runner                                             |
-| **Gemini CLI / Antigravity**      | `planlens hook install --target gemini`                | Passive `AfterTool` capture + blocking `BeforeTool(exit_plan_mode)` gate + `agy -p` / `gemini -p` runners                                                   |
-| **Cursor**                        | `planlens hook install --target cursor`                | Passive `afterFileEdit` & `afterShellExecution` capture + `planlens wait` loop                                                                              |
-| **Codex CLI**                     | `planlens wait` / `codex exec` runner                  | Structured feedback stream + background runner auto-detection                                                                                               |
-| **Custom CLI Runner**             | `.planlens/runners.json` or `~/.planlens/runners.json` | Register any executable with `argsTemplate: ["--prompt", "{{prompt}}"]` and optional `modelArgsTemplate` / `models`                                         |
-| **Per-Runner Model Selection**    | New Requirement, Node Dispatch, Synthesis & Launch     | Choose a model per runner (live Orca discovery, built-in presets, or custom IDs) with `--model` forwarding and independent per-runner `localStorage` memory |
-| **Manual / Inbox Only**           | Built-in `Inbox Only` runner                           | Writes full prompt + Context Pack markdown to `.planlens/request-*.md` for copy-paste                                                                       |
-| **Orca _(optional enhancement)_** | Auto-detected if `orca` CLI is installed               | Unlocks 1-click worktree attach/create, visible agent terminal tabs, focus-window button & auto-closing terminals on node acceptance / re-dispatch          |
-
-### Initialize a Real Project
+## Use It in Your Project
 
 ```bash
 cd /path/to/your/repo
 
-# Create .planlens/blueprint.json (pinned to HEAD SHA) and copy SKILL.md
-node /path/to/planlens/dist/cli.js init --skill
-
-# Optional: materialize an existing Markdown plan or Git diff into a blueprint
-node /path/to/planlens/dist/cli.js init --from-plan
-
-# Start the local workbench
-node /path/to/planlens/dist/cli.js open
-
-# Install native terminal hooks (auto-detects installed tools)
+# Install the hooks; it finds the AI tools this project uses
 node /path/to/planlens/dist/cli.js hook install --target auto
+
+# Open the page
+node /path/to/planlens/dist/cli.js open
 ```
 
----
+An existing project needs no preparation. To see what is already built, click **Have an AI map what is built** on the page: the AI you choose reads the code, the commits and the documents and draws a graph of the features and what builds on what. The program checks that the code of every part is really there, and the AI changes nothing. You need not accept what is already there; from then on the page shows which part was changed and which one broke.
 
-## Long-Horizon Context Engineering (0 Extra LLM Tokens)
+The map has to follow the code, or it misleads. When new code is committed that is on no part of it, or a part was moved or changed a lot, an AI with hooks is told at once and brings the map up to date. Without hooks the page says what is missing, next to the button **Have an AI update the map**.
 
-Inspired by Anthropic's Context Engineering principles, Claude Code scoped rules, Cursor `.mdc` globs, Cline Memory Bank, and append-only ADRs — adapted cleanly to PlanLens's deterministic blueprint graph:
+`planlens init` writes an empty plan, notes the commit from which changes count, and lists the packages, common commands and rule files the project has, without changing any of them. A Markdown plan in the project is only mentioned; run `planlens init --from-plan` to use it.
 
-| Tier                        | Contents                                                                                                                         | Long-Horizon Strategy                                                                       |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| **Tier 1 · Pinned Memory**  | Goal, baseline (`baseRef`/`HEAD`), global & **path-scoped invariants** (`paths: ["ui/src/**"]`), active ADRs, `Context-Rev` hash | **45% budget guardrail**; irrelevant scoped rules are skipped automatically per target node |
-| **Tier 2 · Active Context** | Direct upstream nodes (2 hops), behavior deltas, file boundaries & active/unsettled sibling nodes                                | Always kept focused on the task at hand so parallel agents don't collide                    |
-| **Tier 3 · Milestone Map**  | Sealed iterations (**1 warm summary line per iteration**) + remaining active nodes                                               | Steep compaction (`full` → `compact` → `minimal`) under `tokenBudget` (`800–8000`)          |
-| **Tier 4 · Guardrails**     | Anti-hallucination rules & cold archive pointers (`.planlens/iterations/iter-N.md`)                                              | Read legacy contracts & settled local ADRs strictly on demand                               |
+You can also install the hooks once for the whole computer (`--global`) and run `planlens init` in every project you want looked after; elsewhere they stay silent. What PlanLens keeps in `.planlens/` stays out of commits.
 
-- **100-Point Consistency Audit:** Flags stale accepted evidence, outdated `Context-Rev` on running tasks, active rework, unfilled nodes, overlapping `expectedFiles`, scope drift, missing `verifyCmd`, and Tier-1 memory bloat (`tier1_bloat`).
-- **Drift Policy (`warn` | `block`):** Optionally block dispatching new requirements until high-severity drift is resolved (with an explicit override checkbox).
+### In the Menu Bar of a Mac
 
----
+```bash
+node /path/to/planlens/dist/cli.js menubar --lang en
+```
 
-## CLI Reference
+<p align="center">
+  <img src="docs/assets/menubar-en.png" alt="The list in the menu bar: something is broken in the web shop, all is well in the ledger, and somebody is at its monthly report" width="440" />
+</p>
 
-| Command                                                                              | Description                                                                                              |
-| ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `planlens` / `planlens open [--port 4310] [--plan plan.md] [--no-open] [--readonly]` | Start the local workbench server on `127.0.0.1`                                                          |
-| `planlens --demo [--port 4310] [--no-open]`                                          | Launch zero-disk-write interactive demo mode                                                             |
-| `planlens init [--from-plan] [--skill [dir]]`                                        | Initialize `.planlens/blueprint.json` pinned to `HEAD` SHA and optionally install `SKILL.md`             |
-| `planlens wait [--timeout <sec>] [--json]`                                           | Block until browser approval/new requirement arrives; print structured JSON/Markdown to `stdout`         |
-| `planlens run [--node <id>] [--all-changed] -- <cmd...>`                             | Stream command output live and record objective test evidence to `.planlens/evidence.json`               |
-| `planlens verify --cmd "<cmd>" [--node <id>] [--all-changed]`                        | Run `<cmd>`, append evidence, and exit with `<cmd>`'s exit code                                          |
-| `planlens status [--json] [--plan plan.md]`                                          | Print reconciled node states, honesty warnings & scope drift (exits `2` on failure/drift, `0` otherwise) |
-| `planlens context [--sync] [--json]`                                                 | Audit context health (`Context-Rev`) and sync `.planlens/context-pack.md` (exits `2` when drifted)       |
-| `planlens hook install --target <auto\|claude\|cursor\|codex\|gemini\|all>`          | Install passive capture & optional approval-gate hooks                                                   |
-| `planlens note [--node <id>] "<message>"`                                            | Stream a live progress note to the workbench activity feed                                               |
+No browser needed: there is a **P** at the top right of the screen, and the light in it is green when all is well, red when something is broken, and orange with a number when something waits for you. Click it to see how each project stands and who is doing what; click a project to open it in a window of its own. It only notifies you when something breaks or needs you. Turn on **Open at login** under "⋯", and after a restart it opens the projects that were open before. To take it away, run the same with `--remove`.
 
----
+The app is built on your computer, which takes Apple's command line tools (`xcode-select --install`).
 
-## Full Bilingual Support (English & 简体中文)
+## Day to Day
 
-PlanLens supports **English and Simplified Chinese end to end** — not just UI labels:
+1. **Just say it.** Tell the AI "from now on, show amounts with two decimals" and it records a rule. If it forgets to, the page lists the sentence as possibly missed.
+2. **Leave an example when you fix a bug.** The AI first stores an example that shows the problem and fails, then fixes it and runs it again. From then on it is on guard. When you have time, confirm it with one click: once confirmed, breaking it turns the page red.
+3. **No need to look at everything that is done.** Work is done once its checks pass. You are only asked to look at what no command can tell, such as how something looks, and told where to go and what should come out.
+4. **Then forget about it.** When the code changes, checks and examples run again once the AI stops. If one breaks, the home page turns red and the AI is told what differs.
 
-- Complete key-parity dictionary across UI (`test/i18n.test.ts` enforces 100% key symmetry and non-empty strings in both `en` and `zh`).
-- Built-in demo blueprint overlays in both languages.
-- Localized backend runner labels, semantic relation labels, requirement/dispatch/synthesis prompts, commit message suggestions, delivery summaries, and iteration archive files based on active UI locale (`?lang=en` / `?lang=zh`).
-- Automated test guard verifies **zero CJK leakage** in English backend runners and prompt builders.
+<p align="center">
+  <img src="docs/assets/example-en.png" alt="An example from a bug fix: before and now side by side, on guard whether confirmed or not" width="100%" />
+</p>
 
 ---
 
-## Security Guarantees
+## What It Costs in Tokens
+
+How things stand, the map and what is in work are worked out by a program on your computer, and it runs the checks as well. It calls no model and **costs no tokens**. Only the text that reaches an AI does:
+
+| When                                                                                       | About how much                                             |
+| ------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| A session starts: one page about the project and its rules, and once more after compaction | 2,000 to 3,000                                             |
+| A helper agent that changes code is sent out                                               | 1,000 to 1,500; none as long as the project has no rules   |
+| A file with a rule is edited, the map falls behind, something breaks                       | A few sentences, as a rule once for each                   |
+| An AI maps what is built                                                                   | It reads the code once; later only what the map is missing |
+
+These are estimates from the length of the texts in two real projects. More rules make the page longer, up to about 9,000 characters. Without hooks it costs nothing, and the AI gets none of it.
+
+---
+
+## How the Guardrails Work
+
+- **Checks decide what is done.** Work is done once its checks pass and it is committed; when it breaks after that, the page turns red. Work that nothing checks, and that comes without a word on how to look at it, is not done: the AI has to add that. Features that are already there are guarded the same way.
+- **Examples are on guard from the start.** They run without waiting for you, and when one fails, the AI finds out which side is wrong. For what you confirmed, an AI can only propose another wording, and you choose.
+- **Only the code as it is now counts.** Once the code changes, earlier passes and failures no longer count, and the check runs again when the code has settled and the computer can keep up. A failure in the background is run a second time at once and only counts if it fails again.
+- **Only where the code is.** While a feature is on another branch, nothing turns red here; once it is merged, its examples guard this branch too. A new worktree without its dependencies only says what is missing and checks again when that is there.
+- **You see what is in work.** Everything hangs below the part of the map it belongs to: what is being written in this folder, and what other branches and worktrees committed in the last three days without merging it. With hooks installed it also says which task the AI was given, or what you asked for. Once it is merged, the checks run again.
+- **Nothing runs behind your back.** Only what somebody ran or clicked on this computer before runs by itself, never what a repository brings along. What changes data or cannot run twice never does.
+- **Only your word counts as yours.** What you accepted stays accepted until you send it back or change a decision; a later code change is only noted. An acceptance that came with a repository only means that the work is already there.
+- **Only you release what you sent back.** Reworked code that passes is shown as done again and waiting for your look. Running a check again without changing anything does not count.
+- **No plan needed.** Where rules, dead ends and examples touch files, a card grows there, which you can rename and merge.
+- **Several projects at once.** “All projects” shows for each of them how it stands, in one sentence, with what is broken first.
+
+## Rules and Memory
+
+- **One list:** what you ask for, what you write when accepting or sending back, and the decisions in effect. A rule can be limited to certain files. A note marked "only this time" does not become a rule.
+- **Changes are visible:** when an AI changes a rule, the page shows it before and after, and you can undo it. Every version is kept. An edit based on an outdated version is refused; if two versions do disagree, the page asks you to merge them.
+- **Forbidden words are checked by the program:** a rule can name words or patterns, and new code that contains them is pointed out.
+- **Dead ends** always have a reason. A large block of code that is taken out after a failing test is noted by itself, for you to confirm.
+- **Pick up where you left off:** `planlens resume` shows progress, the next step, the rules, what already failed, the parts the project consists of and what other branches are working on. With hooks installed, every supported tool except Cursor receives it automatically, and again after compaction.
+- **No old words for an AI:** that page is worked out anew each time. Every place in the code is compared with the files as they are, and a part that was changed since the map was drawn says so, so that the AI goes by the code.
+- **No silent data loss:** concurrent writes are locked, and damaged files are backed up before anything replaces them.
+
+**Where it is kept:** in a Git repository in `<git common dir>/planlens/`. All worktrees share it, removing a worktree does not delete it, and `git add` never picks it up. Folders without Git use `.planlens/memory/`. It does not travel with `git clone` or to another computer.
+
+---
+
+## Optional: Working from a Plan
+
+When you want to settle the approach first, write a request on the page, or turn a Markdown plan into one with `planlens init --from-plan`. The plan is kept in `.planlens/blueprint.json`:
+
+- **Questions for you:** what the AI is unsure about becomes a question with options and their consequences, answered with one click.
+- **Dispatch:** write a request on the page and send it to any AI tool, together with the rules, related history and a list of what is already built. When the AI did not get it done, the home page says so, and why.
+- **Graph:** see which features and milestones depend on which. Click one to mark what is up and down from it; sending one back marks what it affects.
+- **Delivery:** commits the files it shows you, locally. All that is done in this round counts as accepted at once and is folded away; what fails or waits for your look stays open. It never pushes or merges.
+
+What an AI receives is limited in length: rules about the task at hand in full, the others by title, finished iterations in one line each, with their details in `.planlens/iterations/`. “Worth a look”, under “Context”, points out results that were not checked again, rules that disagree and changes outside of the plan.
+
+<p align="center">
+  <img src="docs/assets/graph-en.png" alt="The graph of milestones with details on the right" width="100%" />
+</p>
+
+---
+
+## Supported AI Tools
+
+PlanLens needs no particular terminal. What the hooks can do differs between tools:
+
+| Agent / Environment               | How It Connects                                        | Capabilities                                                                                                                                                                                                                                                                                 |
+| --------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude Code**                   | `planlens hook install --target claude`                | Resume brief on start, resume, compaction, and subagent start + edit and test capture + reminders about the rules for the files being edited + your standing requests saved, with a reminder to record them + outdated checks rerun after it stops + `claude -p` runner                      |
+| **Antigravity**                   | `planlens hook install --target antigravity`           | Resume brief (sent again in long sessions) + edit and test capture + outdated checks rerun after it stops + `agy` runner                                                                                                                                                                     |
+| **Gemini CLI**                    | `planlens hook install --target gemini`                | Resume brief (sent again after compaction) + edit and test capture + reminders about the rules for the files being edited + your standing requests saved, with a reminder to record them + outdated checks rerun after it stops + `gemini` runner                                            |
+| **Cursor**                        | `planlens hook install --target cursor`                | Edit and command capture + your standing requests saved (without a reminder to the AI) + outdated checks rerun after it stops + `planlens wait` loop. The resume brief is not sent automatically: run `planlens resume` first                                                                |
+| **Codex CLI**                     | `planlens hook install --target codex`                 | Resume brief on start, resume, compaction, and subagent start + reminders about the rules for the files being edited + your standing requests saved, with a reminder to record them + `codex exec` runner. It does not report test results, so PlanLens runs the check itself after it stops |
+| **Custom CLI Runner**             | `~/.planlens/runners.json` or `.planlens/runners.json` | Any executable, with `argsTemplate: ["--prompt", "{{prompt}}"]` and optional `modelArgsTemplate` / `models`. One that comes with the repository is marked and shows its command, cannot take the name of a built-in tool, and is only preselected after you chose it once                    |
+| **Per-Runner Model Selection**    | New requests, dispatching a milestone, new workspaces  | Choose a model per runner (live Orca discovery, built-in presets, or custom IDs) with `--model` forwarding and a separate memory for each runner                                                                                                                                             |
+| **Only save it to the inbox**     | Built in                                               | Writes the whole prompt to `.planlens/request-*.md`, to paste into any AI                                                                                                                                                                                                                    |
+| **Orca _(optional enhancement)_** | Auto-detected if `orca` CLI is installed               | Unlocks 1-click worktree attach/create, visible agent terminal tabs, focus-window button & auto-closing terminals on node acceptance / re-dispatch                                                                                                                                           |
+
+## Commands
+
+In this table, `planlens` stands for `node /path/to/planlens/dist/cli.js`.
+
+| Command                                                                                                                 | Description                                                                                                                                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `planlens` / `planlens open [--port 4310] [--plan plan.md] [--no-open] [--readonly]`                                    | Opens the page on this computer (`127.0.0.1`), or the one that is open already                                                                                                                                                                                                                                                                        |
+| `planlens --demo [--port 4310] [--no-open]`                                                                             | Launch zero-disk-write interactive demo mode                                                                                                                                                                                                                                                                                                          |
+| `planlens up`                                                                                                           | After a restart of the computer, opens the projects that were open, each at its old address. Not those ended with Ctrl-C or removed from the list                                                                                                                                                                                                     |
+| `planlens menubar [--remove]`                                                                                           | Puts PlanLens in the menu bar of a Mac, or takes it away                                                                                                                                                                                                                                                                                              |
+| `planlens init [--from-plan [--plan <file>]] [--skill [dir]]`                                                           | Writes an empty plan, notes the commit from which changes count, and lists the packages, commands and rule files the project has; a plan without a starting point gets one when you run it again. `--from-plan` takes over a Markdown plan (`--plan` says which; finished tasks are left out), `--skill` copies the guide for agents                  |
+| `planlens map [show \| set < map.json]`                                                                                 | For an AI: alone it prints how to draw a map of what is built, `show` prints the one there is, `set` checks paths and edges and stores it. Storing it again replaces the old one, except for what somebody has begun or you have judged                                                                                                               |
+| `planlens wait [--timeout <sec>] [--json]`                                                                              | Block until browser approval/new requirement arrives; print structured JSON/Markdown to `stdout`                                                                                                                                                                                                                                                      |
+| `planlens run [--node <id>] [--all-changed] -- <cmd...>`                                                                | Runs a command as usual and records its result in `.planlens/evidence.json`                                                                                                                                                                                                                                                                           |
+| `planlens verify [<milestone or example id>...] [--force]`                                                              | Runs the check of a milestone and the examples made for it, or the examples you name. Without ids it runs all that has no result for the code as it is and may run by itself, and lists what fails now and what only runs when you name it. Exits with `1` when something fails. A pass is reused while the code is the same; `--force` runs it again |
+| `planlens verify --cmd "<cmd>" [--node <id>] [--all-changed] [--force]`                                                 | Runs this command, records the result and exits with the same code; `--all-changed` records it for every milestone that has begun                                                                                                                                                                                                                     |
+| `planlens example add [--node <id>] [--path <path>]... < example.json`                                                  | Store one example or a list and run each once; prints how to write one when it gets no input                                                                                                                                                                                                                                                          |
+| `planlens example set <id> --base <version> [--quote "<owner's words>"] < example.json`                                 | Change an example; name only the fields to replace. What you confirmed stays in force until you decide                                                                                                                                                                                                                                                |
+| `planlens example list [<id>...] [--all]` / `planlens example drop <id>`                                                | Show examples, or take back a proposal nobody confirmed                                                                                                                                                                                                                                                                                               |
+| `planlens status [--json] [--plan plan.md] [--lang zh\|en]`                                                             | Begins with the same sentence as the page, then what needs you, how milestones and modules stand, and changes outside of the plan. Exits with `2` when something fails, has to be redone or is outside of the plan                                                                                                                                    |
+| `planlens context [--sync] [--json]`                                                                                    | Shows how much an AI is sent with a task and what is worth a look; `--sync` writes the text to `.planlens/context-pack.md`. Exits with `2` when something serious is open                                                                                                                                                                             |
+| `planlens resume [--json] [--lang zh\|en]`                                                                              | Print a resume brief: progress, next step, rules, and dead ends                                                                                                                                                                                                                                                                                       |
+| `planlens rule set "<text>" [--path <path>]... [--not-for "<text>"] [--forbid "<text>"]... [--quote "<owner's words>"]` | Record a rule; to change one, add `--id <id> --base <version>`                                                                                                                                                                                                                                                                                        |
+| `planlens rule show (<id>... \| --for <path>...)` / `planlens rule list [--all]`                                        | Print rules in full, or the rules that apply to certain files                                                                                                                                                                                                                                                                                         |
+| `planlens rule retire <id> --base <version>` / `planlens rule undo <id> --base <version>`                               | Drop a rule, or undo its latest change                                                                                                                                                                                                                                                                                                                |
+| `planlens deadend add "<approach>" --reason "<why>" [--path <path>]...`                                                 | Record an abandoned approach; the reason is required                                                                                                                                                                                                                                                                                                  |
+| `planlens deadend list [--all]` / `planlens deadend (confirm \| retract) <id>`                                          | List, confirm, or withdraw dead ends                                                                                                                                                                                                                                                                                                                  |
+| `planlens memory list [--all] [--json]`                                                                                 | Show the development journal                                                                                                                                                                                                                                                                                                                          |
+| `planlens memory milestones [--json]`                                                                                   | List every milestone already built, on any branch                                                                                                                                                                                                                                                                                                     |
+| `planlens memory retract <id> [--reason "<why>"]`                                                                       | Withdraw an attempt or lesson that is out of date                                                                                                                                                                                                                                                                                                     |
+| `planlens memory purge [<id>]`                                                                                          | Erase a password that ended up in PlanLens records                                                                                                                                                                                                                                                                                                    |
+| `planlens hook install --target <auto\|all\|claude\|codex\|antigravity\|gemini\|cursor> [--global]`                     | Installs the hooks; `--global` does so once for the whole computer, and they only speak up in projects where `planlens init` ran                                                                                                                                                                                                                      |
+| `planlens note [--node <id>] "<message>"`                                                                               | Sends a progress note to the open page and its terminal                                                                                                                                                                                                                                                                                               |
+
+---
+
+## Security
 
 - **Loopback-only binding:** Binds strictly to `127.0.0.1` (never `0.0.0.0`).
-- **`Host` & `Origin` protection:** Rejects non-loopback `Host` or `Origin` headers with `403` to prevent DNS rebinding and cross-origin attacks.
-- **Zero telemetry / zero external calls:** All blueprint parsing, Git checks, honesty scanning, context compilation, and local commits stay 100% on your machine.
-- **Safe process execution:** Git and custom runners are invoked via `execFile` / `spawn` with `shell: false` (no shell interpolation); `verifyCmd` execution from UI asks for explicit confirmation.
-- **Non-destructive workspace management:** Removing a workspace from the Fleet only stops its local PlanLens server and unregisters it from `~/.planlens/registry.json` — it **never** deletes source code, Git worktrees, or `.planlens/` records.
+- **`Host` & `Origin` protection:** Rejects non-loopback `Host` or `Origin` headers, and API requests started by other websites, with `403` to prevent DNS rebinding and cross-origin attacks.
+- **Zero telemetry / zero external calls:** Reading plans, looking at Git, scanning code, preparing context and committing all happen on your computer.
+- **Journal masking and isolation:** Values of 8 or more characters with secret-like names in `.env*`, `.npmrc`, and the environment are masked by value before anything is recorded; other secrets are recognized by common formats. Short passwords and ones that look like ordinary words can slip through; erase them with `planlens memory purge`. Recorded text enters prompts marked as history, not instructions.
+- **Safe process execution:** Git and custom runners are invoked via `execFile` / `spawn` with `shell: false` (no shell interpolation); `verifyCmd` execution from UI asks for explicit confirmation. Automatic re-runs only use commands that already ran on this computer and examples you confirmed, and are stopped with their child processes after 10 minutes. Only one check runs at a time in a worktree, and when it ends, servers it left in the background are ended with it.
+- **Non-destructive workspace management:** Removing a project from the list of all projects only stops its local PlanLens server and unregisters it from `~/.planlens/registry.json` — it **never** deletes source code, Git worktrees, or `.planlens/` records.
 - **Local-only delivery commit:** Delivery commits run `git commit` locally excluding `.planlens/`, and never push or merge to remote branches automatically.
 - **Read-only & demo isolation:** `--readonly` blocks all mutating APIs (`403`); `--demo` performs zero filesystem writes.
 
+## Where It Stands
+
+Everything above works today, and PlanLens is developed with PlanLens. What was really tried, and what was not:
+
+| How far                                                            | What                            |
+| ------------------------------------------------------------------ | ------------------------------- |
+| Tried in real sessions; the AI got the page and used it            | Claude Code, Antigravity        |
+| The hooks fire, but whether the AI reads the page is not confirmed | Codex                           |
+| Built from the official documentation, not run for real yet        | Gemini CLI, Cursor              |
+| Systems and browsers it was tried on                               | macOS, Chrome                   |
+| Not tried                                                          | Windows, Linux, Safari, Firefox |
+
+There are no numbers yet on what months of use bring. If something gets in your way, please open an issue.
+
+## Limits
+
+- PlanLens can deliver the rules to an AI but cannot guarantee that it follows them, and it does not judge whether two rules contradict each other.
+- Standing requests are recognized by wording, so one without words like "from now on" is missed.
+- The reminder about similar requests compares words, so it often misses a repeat that is worded differently.
+- Dead ends are only noted by themselves when a large block of code is taken out. Record others with `planlens deadend add`.
+- The map of what is built is what an AI made of the code. The program only checks that the code is there and that nothing runs in a circle, not whether the parts make sense. If they do not, have it drawn again. The texts and edges are from the day it was drawn; the program can only mark which parts were changed since.
+- What is in work means the branches and worktrees on this computer, not those of other people. What the task of a helper agent is called and what you asked for only shows with hooks installed; so far only Claude Code provides the names of such tasks.
+- Checks are written by an AI as well, so a pass only speaks for what they test. The home page says where there are only self-tests.
+- When only a file outside of Git changes, such as `.env`, examples do not run again by themselves.
+- In a project unpacked from an archive that contains `.planlens/`, the rules in there count as yours. Look at that folder first when you do not know the project; no command in it runs by itself.
+- The app for the menu bar is for the Mac only.
+
 ---
 
-## Development & Testing
+## Development
 
 ```bash
 npm install
-npm run smoke    # builds server + UI, type-checks UI, runs CLI check & Vitest suite
+npm run smoke    # builds server and page, checks types, runs the CLI check and all tests
 ```
 
-All 20 test suites (114 tests) cover schema validation, Git diff inspection, honesty scanning, rework cascades, shared-file ownership transfer, Fleet proxy isolation, workspace detach, Orca terminal GC (against an isolated mock CLI), auto-reverify healing, iteration folding/archiving, 4-tier context engineering, bilingual parity, and UI design-system guards.
-
----
-
-## Project Layout
-
-```text
-src/
-  cli.ts                     # CLI entry point (open, init, wait, run, verify, status, context, hook, note)
-  server/httpServer.ts       # Localhost HTTP + SSE server, auto-reverify, iteration sealing, terminal GC, Fleet proxy
-  engine/
-    schema.ts                # Blueprint, Iteration, Review & Evidence strict validators
-    reconciler.ts            # Deterministic node state, rework cascade, shared-file transfer & auto-heal
-    contextManager.ts        # 4-tier compiler, path-scoped rules, warm/cold folding, ADR settlement & audit
-    runners.ts               # Multi-AI runner discovery, semantic edge matching & bilingual prompt builders
-    delivery.ts              # Local-only delivery readiness & commit helper
-    scopeDriftExplainer.ts   # Explainable commit-level scope drift attribution
-    honestyScanner.ts        # Diff-added-line TODO/mock/stub scanner (non-test files)
-    gitInspector.ts          # Safe execFile Git inspection & merge-base tracking
-    fleetRegistry.ts         # Multi-workspace registry (~/.planlens/registry.json)
-    orca.ts                  # Optional Orca CLI integration & owned terminal handle GC
-ui/src/                      # React 19 + Tailwind CSS v4 studio UI (Obsidian dark & Paper light)
-templates/SKILL.md           # Agent protocol template for Claude Code / Cursor / Codex / Gemini
-test/                        # 20 Vitest suites (114 tests)
-docs/assets/                 # Publication screenshots
-```
-
----
+The page, the command line and the prompts for agents exist in English and Chinese. Tests check that both have the same keys and that English mode shows no Chinese.
 
 ## License
 

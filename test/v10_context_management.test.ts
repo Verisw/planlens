@@ -2,16 +2,15 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, inject, it } from "vitest";
 import {
   buildProjectContextSnapshot,
-  compileContextPacket,
-  computeContextHash,
   defaultProjectContextConfig,
   type ProjectContextConfig,
   type ProjectContextSnapshot,
 } from "../src/engine/contextManager.js";
 import type { WorkbenchSnapshot } from "../src/engine/reconciler.js";
+import { hashStatement } from "../src/engine/schema.js";
 import { startServer } from "../src/server/httpServer.js";
 
 const tempDirs: string[] = [];
@@ -76,7 +75,16 @@ function initRepo(dir: string): string {
   return baseSha;
 }
 
+const PINNED = "Always keep local-only storage";
+
 function makeSyntheticSnapshot(nodeCount = 12): WorkbenchSnapshot {
+  const pinned = {
+    assumptionId: "a-pinned",
+    nodeId: "n-1",
+    statementHash: hashStatement(PINNED),
+    action: "approve" as const,
+    selectedOption: "Local JSON only",
+  };
   const nodes = Array.from({ length: nodeCount }, (_, idx) => ({
     id: `n-${idx + 1}`,
     title: `Milestone ${idx + 1}`,
@@ -95,7 +103,6 @@ function makeSyntheticSnapshot(nodeCount = 12): WorkbenchSnapshot {
       : idx === 1
         ? "needs_rework"
         : "waiting") as WorkbenchSnapshot["nodes"][number]["humanState"],
-    signoffStale: idx === 0,
     reworkReasons: idx === 1 ? ["Need strict error code"] : [],
     downstreamNodeIds: [],
     matchedFiles:
@@ -119,17 +126,11 @@ function makeSyntheticSnapshot(nodeCount = 12): WorkbenchSnapshot {
         ? [
             {
               id: "a-pinned",
-              statement: "Always keep local-only storage",
+              statement: PINNED,
               risk: "high" as const,
-              statementHash: "abc12345",
+              statementHash: pinned.statementHash,
               state: "approved" as const,
-              decision: {
-                assumptionId: "a-pinned",
-                nodeId: "n-1",
-                statementHash: "abc12345",
-                action: "approve" as const,
-                selectedOption: "Local JSON only",
-              },
+              decision: pinned,
             },
           ]
         : [],
@@ -145,7 +146,6 @@ function makeSyntheticSnapshot(nodeCount = 12): WorkbenchSnapshot {
     behaviorDeltas: [],
     status: "not_started",
     humanState: "waiting",
-    signoffStale: false,
     reworkReasons: [],
     downstreamNodeIds: [],
     matchedFiles: [],
@@ -162,14 +162,20 @@ function makeSyntheticSnapshot(nodeCount = 12): WorkbenchSnapshot {
       title: "Synthetic Project",
       goal: "Prevent drift across growing requirements",
       baseRef: "aaaaaaa",
-      nodes: [],
+      nodes: nodes.map(({ id, title, summary, expectedFiles, assumptionStates }) => ({
+        id,
+        title,
+        summary,
+        expectedFiles,
+        assumptions: assumptionStates.map(({ id, statement, risk }) => ({ id, statement, risk })),
+      })),
       edges: [{ from: "n-1", to: "n-2", label: "depends" }],
     },
     review: {
       blueprintVersion: "1",
       reviewedAt: "2026-12-20T10:00:00.000Z",
       overallStatus: "approved",
-      decisions: [],
+      decisions: [pinned],
       generalNotes: "Keep every response fast and deterministic.",
     },
     overallStatus: "changes_requested",
@@ -221,56 +227,33 @@ afterEach(() => {
 });
 
 describe("planlens v1.0 context management & anti-drift engine", () => {
-  it("computes deterministic contextHash sensitive to invariant and decision changes", () => {
-    const baseInv = {
-      id: "inv-1",
-      title: "Localhost only",
-      rule: "Bind only to 127.0.0.1",
-      category: "architecture" as const,
-      enabled: true,
-      createdAt: "2026-12-20T00:00:00.000Z",
-    };
-    const h1 = computeContextHash({
-      goal: "Ship safely",
-      baseRef: "abc123",
-      invariants: [baseInv],
-      lockedDecisions: [],
-      acceptedContracts: [],
-    });
-    const h2 = computeContextHash({
-      goal: "Ship safely",
-      baseRef: "abc123",
-      invariants: [{ ...baseInv }],
-      lockedDecisions: [],
-      acceptedContracts: [],
-    });
-    const h3 = computeContextHash({
-      goal: "Ship safely",
-      baseRef: "abc123",
-      invariants: [{ ...baseInv, rule: "Bind to 127.0.0.1 with Host check" }],
-      lockedDecisions: [],
-      acceptedContracts: [],
-    });
-    const h4 = computeContextHash({
-      goal: "Ship safely",
-      baseRef: "abc123",
-      invariants: [baseInv],
-      lockedDecisions: [
-        {
-          nodeId: "n1",
-          nodeTitle: "Node 1",
-          assumptionId: "a1",
-          statement: "Pick mode",
-          action: "override",
-          selectedOption: "Strict",
+  it("changes contextHash with the rules and decisions, and only with them", () => {
+    const hash = (rule: string, chosen = "Local JSON only") => {
+      const snapshot = makeSyntheticSnapshot(4);
+      snapshot.review!.decisions[0]!.selectedOption = chosen;
+      return buildProjectContextSnapshot({
+        cwd: undefined,
+        snapshot,
+        config: {
+          ...defaultProjectContextConfig(),
+          invariants: [
+            {
+              id: "inv-1",
+              title: "Localhost only",
+              rule,
+              category: "architecture",
+              enabled: true,
+              createdAt: "2026-12-20T00:00:00.000Z",
+            },
+          ],
         },
-      ],
-      acceptedContracts: [],
-    });
-    expect(h1).toMatch(/^[0-9a-f]{8}$/);
-    expect(h1).toBe(h2);
-    expect(h3).not.toBe(h1);
-    expect(h4).not.toBe(h1);
+      }).contextHash;
+    };
+    const before = hash("Bind only to 127.0.0.1");
+    expect(before).toMatch(/^[0-9a-f]{8}$/);
+    expect(hash("Bind only to 127.0.0.1")).toBe(before);
+    expect(hash("Bind to 127.0.0.1 with Host check")).not.toBe(before);
+    expect(hash("Bind only to 127.0.0.1", "SQLite")).not.toBe(before);
   });
 
   it("compacts Tier 3 under tight tokenBudget while keeping Tier 1 pinned and detecting drift issues", () => {
@@ -290,9 +273,14 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
       ],
     };
 
-    const ctx = buildProjectContextSnapshot({
+    const params = {
+      cwd: undefined,
       snapshot,
       config,
+      targetNodeId: "n-2",
+    };
+    const ctx = buildProjectContextSnapshot({
+      ...params,
       requests: [
         {
           id: "req-active",
@@ -305,15 +293,14 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
           contextHash: "00000000",
         },
       ],
-      targetNodeId: "n-2",
       locale: "zh",
     });
 
     expect(ctx.compiledPacket.truncated).toBe(true);
     expect(ctx.compiledPacket.markdown).toContain("Never break local privacy");
     expect(ctx.compiledPacket.markdown).toContain("Local JSON only");
-    expect(ctx.compiledPacket.includedSections).toContain("tier1_pinned");
-    expect(ctx.compiledPacket.includedSections).toContain("tier4_guardrails");
+    expect(ctx.compiledPacket.markdown).toContain("### 项目和规矩");
+    expect(ctx.compiledPacket.markdown).toContain("### 动手时");
 
     const cats = new Set(ctx.health.issues.map((i) => i.category));
     expect(cats.has("stale_accepted")).toBe(true);
@@ -325,20 +312,17 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
     expect(cats.has("missing_verify")).toBe(true);
     expect(cats.has("budget_compacted")).toBe(true);
     expect(ctx.health.status).toBe("drifted");
-
-    // Sanity check direct compiler helper
-    const packet = compileContextPacket({
-      snapshot,
-      config,
-      lockedDecisions: ctx.lockedDecisions,
-      acceptedContracts: ctx.acceptedContracts,
-      activeWork: ctx.activeWork,
-      contextHash: ctx.contextHash,
-      targetNodeId: "n-2",
-      locale: "en",
+    const order = ["high", "medium", "low"];
+    const severities = ctx.health.issues.map((issue) => order.indexOf(issue.severity));
+    expect(severities).toEqual([...severities].sort());
+    expect(ctx.health.issues.find((issue) => issue.category === "scope_drift")).toMatchObject({
+      title: "有计划外的文件改动",
+      remediation: expect.stringContaining(params.snapshot.scopeDriftFiles[0]!.path),
     });
-    expect(packet.markdown).toContain("[Tier 1] Pinned Project Memory");
-    expect(packet.markdown).toContain("[Tier 4] Anti-Hallucination");
+
+    const english = buildProjectContextSnapshot({ ...params, locale: "en" }).compiledPacket;
+    expect(english.markdown).toContain("### The Project and Its Rules");
+    expect(english.markdown).toContain("### While You Work");
   });
 
   it("serves context APIs, injects Context Pack on dispatch, detects outdated dispatch, blocks on drift, and proxies across fleet", async () => {
@@ -362,15 +346,6 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ version: "1", invariants: [] }),
-          })
-        ).status,
-      ).toBe(403);
-      expect(
-        (
-          await fetch(`${roServer.url}/api/context/sync`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({}),
           })
         ).status,
       ).toBe(403);
@@ -521,7 +496,7 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
       });
       expect(forcedRes.status).toBe(201);
 
-      // Fleet proxy supports /api/context and /api/context/sync
+      // Another project is read through this one
       const fleetBody = (await (await fetch(`${hostServer.url}/api/fleet`)).json()) as {
         fleet: Array<{ workspaceId: string; port: number }>;
       };
@@ -532,17 +507,6 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
         `${hostServer.url}/api/fleet/proxy/${peerEntry.workspaceId}/api/context?lang=zh`,
       );
       expect(proxyGet.status).toBe(200);
-      const proxySync = await fetch(
-        `${hostServer.url}/api/fleet/proxy/${peerEntry.workspaceId}/api/context/sync`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({}),
-        },
-      );
-      expect(proxySync.status).toBe(200);
-      const proxySyncBody = (await proxySync.json()) as ProjectContextSnapshot;
-      expect(proxySyncBody.contextPackSynced).toBe(true);
     } finally {
       await roServer.close();
       await peerServer.close();
@@ -553,7 +517,7 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
   it("runs CLI `planlens context --sync --json` and exits 0 when healthy / 2 when drifted", () => {
     const dir = makeTempDir("planlens-ctx-cli-");
     initRepo(dir);
-    const cliPath = path.resolve(process.cwd(), "dist", "cli.js");
+    const cliPath = path.join(inject("compiledDir"), "cli.js");
 
     const okOut = execFileSync(process.execPath, [cliPath, "context", "--sync", "--json"], {
       cwd: dir,
@@ -601,7 +565,7 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
     expect(driftedJson.health.issues.some((i) => i.category === "rework_active")).toBe(true);
   });
 
-  it("supports path-scoped invariants, warm iteration folding, ADR settlement, Tier 1 45% cap, tier1_bloat audit, and cold archive writing", async () => {
+  it("scopes rules to the milestone, folds delivered iterations, caps Tier 1, and writes a cold archive", async () => {
     const base = makeSyntheticSnapshot(4);
     base.blueprint.iterations = [
       {
@@ -643,29 +607,25 @@ describe("planlens v1.0 context management & anti-drift engine", () => {
       ],
     };
 
-    // Targeting UI node includes scoped UI rule; targeting server node skips it
-    const uiCtx = buildProjectContextSnapshot({
-      snapshot: base,
-      config,
-      targetNodeId: "n-3",
-      locale: "zh",
-    });
-    expect(uiCtx.compiledPacket.markdown).toContain("UI Design Tokens");
-    expect(uiCtx.compiledPacket.skippedScopedInvariantsCount).toBeUndefined();
-    expect(uiCtx.compiledPacket.foldedIterationCount).toBe(1);
-    expect(uiCtx.compiledPacket.markdown).toContain(".planlens/iterations/iter-1.md");
-    expect(uiCtx.compiledPacket.settledDecisionCount).toBe(1);
-    expect(uiCtx.compiledPacket.tier1TrimmedCount).toBeGreaterThan(0);
-    expect(uiCtx.health.issues.some((i) => i.category === "tier1_bloat")).toBe(true);
+    const packetFor = (targetNodeId: string) =>
+      buildProjectContextSnapshot({
+        cwd: undefined,
+        snapshot: base,
+        config,
+        targetNodeId,
+        locale: "zh",
+      }).compiledPacket;
 
-    const serverCtx = buildProjectContextSnapshot({
-      snapshot: base,
-      config,
-      targetNodeId: "n-4",
-      locale: "zh",
-    });
-    expect(serverCtx.compiledPacket.markdown).not.toContain("UI Design Tokens");
-    expect(serverCtx.compiledPacket.skippedScopedInvariantsCount).toBe(1);
+    const ui = packetFor("n-3");
+    expect(ui.markdown).toContain("Always use semantic CSS variables");
+    expect(ui.foldedIterationCount).toBe(1);
+    expect(ui.markdown).toContain(".planlens/iterations/iter-1.md");
+    expect(ui.tier1TrimmedCount).toBeGreaterThan(0);
+
+    // Rules about other files are named, so nobody works against them unknowingly.
+    const server4 = packetFor("n-4").markdown;
+    expect(server4).toContain("inv-ui (ui/src/**) — UI Design Tokens");
+    expect(server4).not.toContain("Always use semantic CSS variables");
 
     // Cold archive written automatically on POST /api/iterations/archive
     const repoDir = makeTempDir("planlens-v108-archive-");

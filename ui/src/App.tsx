@@ -1,11 +1,12 @@
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { BlueprintGraph, computeEffectiveReworkDetails } from "./components/BlueprintGraph";
 import { CommandPalette } from "./components/CommandPalette";
 import { ContextModal } from "./components/ContextModal";
 import { DeliveryModal } from "./components/DeliveryModal";
-import { FleetOverview } from "./components/FleetOverview";
-import { FocusList } from "./components/FocusList";
+import { FleetOverview, labelOfProblem } from "./components/FleetOverview";
+import { HomeView, type Opened } from "./components/HomeView";
 import {
   AlertTriangleIcon,
   CheckIcon,
@@ -25,38 +26,75 @@ import {
 import { LaunchProjectModal } from "./components/LaunchProjectModal";
 import { NewRequirementModal } from "./components/NewRequirementModal";
 import { NodeInspector, UnifiedDiffView } from "./components/NodeInspector";
+import { MapNotes } from "./components/OtherWork";
+import { PlanOffer } from "./components/PlanOffer";
+import { hintFor, isAboutAddress, StaleNotice } from "./components/StaleNotice";
+import { useContextHealth } from "./contextHealth";
+import { describeDispatch, requestOutcome, type ToastKind } from "./dispatchOutcome";
 import {
-  getDemoAssumptionStatement,
-  getDemoBlueprintTitle,
+  dropKeptDrafts,
+  hasUnsavedText,
+  keptDrafts,
+  UnsavedPrompt,
+  useLeaveGuard,
+  useUnsaved,
+} from "./drafts";
+import { changeExamples, isOutdated, type Refusal } from "./exampleChanges";
+import { listHomelessExamples } from "./exampleForm";
+import {
+  type ExampleChoice,
+  followOwnChange,
+  listMoved,
+  listWaiting,
+  markSeen,
+  type OwnChange,
+  setTick,
+  toConfirm,
+  updateSeen,
+} from "./examples";
+import { countBroken, nameOf, placeOf, useFleet } from "./fleet";
+import { attentionOf, canMoveBase, isBrokenNow, listCardIds } from "./home";
+import {
+  getDemoBlueprintText,
+  getDemoExamples,
   getDemoGeneralNotes,
+  getDemoNodes,
   getDemoNodeTitle,
-  getDemoOptionLabel,
   type Locale,
   loadInitialLocale,
   MESSAGES,
   persistLocale,
 } from "./i18n";
+import { inTurn } from "./oneAtATime";
+import { useIsSeen, useProjectFeed } from "./projectFeed";
+import { useRerun } from "./rerun";
+import { explainConflict, listHomeless, rebaseAnswer } from "./reviewConflicts";
+import { presetRunner } from "./runners";
+import { followSelection } from "./selection";
+import { ask, baseOf, nameOwnProject, projectAt, reasonOf, ServiceError } from "./service";
+import { type DraftedNode, fill, hasBegun, listAttention } from "./statusLines";
 import { applyTheme, loadInitialTheme, persistTheme, type StudioTheme } from "./theme";
 import {
-  type ActivityEvent,
+  type DispatchOutcome,
+  type ExampleView,
   type FleetServerStatus,
   isDecisionEqual,
-  isSignoffEqual,
-  loadPreferredRunnerId,
+  isFinished,
   loadPreferredRunnerModel,
   type NodeSignoff,
-  type ProjectContextSnapshot,
+  type NodeSignoffAction,
+  type ReapedTerminalInfo,
   type ReconciledNode,
+  type ReviewConflict,
   type ReviewDecision,
-  type RunnerInfo,
+  type RunnersResponse,
   type ScopeDriftExplanation,
   type VerifyResponse,
   type WorkbenchSnapshot,
 } from "./types";
+import { chooseVerdict, type Drafts, findUnsaved, type SetAside } from "./unsaved";
 
 const CONFIRMED_CMDS_STORAGE_KEY = "planlens:confirmed-verify-cmds";
-
-type SseStatus = "connecting" | "live" | "reconnecting";
 
 function loadConfirmedCommands(): Set<string> {
   try {
@@ -80,192 +118,30 @@ function persistConfirmedCommands(cmds: Set<string>): void {
   }
 }
 
-function buildAgentPrompt(
-  snapshot: WorkbenchSnapshot,
-  effectiveDecisions: ReviewDecision[],
-  effectiveSignoffs: NodeSignoff[],
-  generalNotes: string,
-  locale: Locale,
-): string {
-  const t = MESSAGES[locale];
-  const isDemo = snapshot.mode.demo;
-  const lines: string[] = [];
-  const bpTitle = getDemoBlueprintTitle(snapshot.blueprint.title, isDemo, locale);
-  lines.push(`${t.promptHeaderPrefix} ${bpTitle}`);
-  lines.push("");
-  lines.push(
-    `- **${t.promptBlueprintVersion}** ${snapshot.blueprint.version} | **${t.promptOverallStatus}** ${snapshot.overallStatus}`,
-  );
-  if (snapshot.git.isGitRepo) {
-    lines.push(
-      `- **${t.promptBranch}** \`${snapshot.git.branch}\` | **${t.promptBaseRef}** \`${snapshot.git.baseRef}\` | **${t.promptHead}** \`${snapshot.git.headSha.slice(0, 7)}\``,
-    );
-  }
-  if (snapshot.git.warning) {
-    lines.push(`- **${t.promptGitWarning}** ${snapshot.git.warning}`);
-  }
-  lines.push(
-    `- **${t.promptProgress}** ${snapshot.summary.verifiedCount}/${snapshot.summary.totalNodes} ${t.promptVerifiedWord}, ${snapshot.summary.failedOrDriftCount} ${t.promptFailedWord}, ${snapshot.summary.warningsCount} ${t.promptWarningsWord}, ${snapshot.summary.scopeDriftCount} ${t.promptScopeDriftWord}`,
-  );
-  lines.push("");
-
-  const nodeTitleById = new Map(
-    snapshot.nodes.map((n) => [n.id, getDemoNodeTitle(n.id, n.title, isDemo, locale)]),
-  );
-  const assumptionStatementById = new Map<string, string>();
-  for (const node of snapshot.nodes) {
-    for (const a of node.assumptionStates) {
-      assumptionStatementById.set(
-        a.id,
-        getDemoAssumptionStatement(a.id, a.statement, isDemo, locale),
-      );
-    }
-  }
-
-  const overrides = effectiveDecisions.filter((d) => d.action === "override");
-  const rejections = effectiveDecisions.filter((d) => d.action === "reject");
-  const approvedCount = effectiveDecisions.filter((d) => d.action === "approve").length;
-
-  lines.push(t.promptDecisionsTitle);
-  if (overrides.length === 0 && rejections.length === 0) {
-    lines.push(
-      approvedCount > 0
-        ? `${t.promptNoOverridesWithApprovedPrefix}${approvedCount}${t.promptNoOverridesWithApprovedSuffix}`
-        : t.promptNoDecisionsYet,
-    );
-  } else {
-    if (overrides.length > 0) {
-      lines.push(t.promptOverridesTitle);
-      for (const d of overrides) {
-        const nodeLabel = nodeTitleById.get(d.nodeId) ?? d.nodeId;
-        const stmt = assumptionStatementById.get(d.assumptionId);
-        const choiceLabel = d.selectedOption
-          ? getDemoOptionLabel(d.selectedOption, isDemo, locale)
-          : "";
-        const choice = choiceLabel ? ` -> **${choiceLabel}**` : "";
-        const note = d.note ? ` — ${t.promptNotePrefix} ${d.note}` : "";
-        lines.push(
-          `- **[${nodeLabel}]** \`${d.assumptionId}\`${choice}${stmt ? ` ("${stmt}")` : ""}${note}`,
-        );
-      }
-      lines.push("");
-    }
-    if (rejections.length > 0) {
-      lines.push(t.promptRejectionsTitle);
-      for (const d of rejections) {
-        const nodeLabel = nodeTitleById.get(d.nodeId) ?? d.nodeId;
-        const stmt = assumptionStatementById.get(d.assumptionId);
-        const note = d.note ? ` — ${t.promptNotePrefix} ${d.note}` : "";
-        lines.push(
-          `- **[${nodeLabel}]** \`${d.assumptionId}\`${stmt ? ` ("${stmt}")` : ""}${note}`,
-        );
-      }
-      lines.push("");
-    }
-    if (approvedCount > 0) {
-      lines.push(`${t.promptOtherApprovedPrefix}${approvedCount}${t.promptOtherApprovedSuffix}`);
-    }
-  }
-  lines.push("");
-
-  const notesWithText = effectiveDecisions.filter(
-    (d) => d.action === "approve" && d.note && d.note.trim().length > 0,
-  );
-  if (notesWithText.length > 0) {
-    lines.push(t.promptNotesOnApprovedTitle);
-    for (const d of notesWithText) {
-      const nodeLabel = nodeTitleById.get(d.nodeId) ?? d.nodeId;
-      lines.push(`- **[${nodeLabel}]** \`${d.assumptionId}\`: ${d.note}`);
-    }
-    lines.push("");
-  }
-
-  if (snapshot.scopeDriftFiles.length > 0) {
-    lines.push(t.promptScopeDriftTitle);
-    for (const file of snapshot.scopeDriftFiles) {
-      lines.push(`- \`${file.path}\` (${file.status}, +${file.additions}/-${file.deletions})`);
-    }
-    lines.push(t.promptScopeDriftHint);
-    lines.push("");
-  }
-
-  const nodesWithFindings = snapshot.nodes.filter((n) => n.findings.length > 0);
-  if (nodesWithFindings.length > 0) {
-    lines.push(t.promptHonestyWarningsTitle);
-    for (const node of nodesWithFindings) {
-      const nodeLabel = getDemoNodeTitle(node.id, node.title, isDemo, locale);
-      lines.push(`- **${nodeLabel}** (\`${node.id}\`):`);
-      for (const f of node.findings.slice(0, 10)) {
-        lines.push(`  - \`${f.path}:${f.line}\` [${f.marker}] \`${f.snippet}\``);
-      }
-      if (node.findings.length > 10) {
-        lines.push(
-          `  - ${t.promptMoreFindingsPrefix}${node.findings.length - 10}${t.promptMoreFindingsSuffix}`,
-        );
-      }
-    }
-    lines.push("");
-  }
-
-  const failedNodes = snapshot.nodes.filter((n) => n.status === "drift_or_failed");
-  if (failedNodes.length > 0) {
-    lines.push(t.promptFailedNodesTitle);
-    for (const node of failedNodes) {
-      const nodeLabel = getDemoNodeTitle(node.id, node.title, isDemo, locale);
-      const exitCode = node.latestEvidence?.exitCode ?? t.promptUnknownExit;
-      lines.push(
-        `- **${nodeLabel}** (\`${node.id}\`) — ${t.exitCodePrefix} ${exitCode}${node.verifyCmd ? ` (\`${node.verifyCmd}\`)` : ""}`,
-      );
-    }
-    lines.push("");
-  }
-
-  const reworkSignoffs = effectiveSignoffs.filter((s) => s.action === "rework");
-  const acceptedSignoffs = effectiveSignoffs.filter((s) => s.action === "accepted");
-  if (reworkSignoffs.length > 0 || acceptedSignoffs.length > 0) {
-    lines.push(
-      locale === "zh" ? "## 节点人工验收与返工联动" : "## Human Node Sign-Offs & Rework Cascade",
-    );
-    for (const s of reworkSignoffs) {
-      const nodeLabel = nodeTitleById.get(s.nodeId) ?? s.nodeId;
-      const note = s.note ? ` — ${s.note}` : "";
-      lines.push(`- [REWORK] **${nodeLabel}** (\`${s.nodeId}\`)${note}`);
-    }
-    if (acceptedSignoffs.length > 0) {
-      lines.push(
-        locale === "zh"
-          ? `- 已验收通过：${acceptedSignoffs.map((s) => `\`${s.nodeId}\``).join("、")}`
-          : `- Accepted: ${acceptedSignoffs.map((s) => `\`${s.nodeId}\``).join(", ")}`,
-      );
-    }
-    lines.push("");
-  }
-
-  if (generalNotes.trim().length > 0) {
-    lines.push(t.promptGeneralNotesTitle);
-    lines.push(generalNotes.trim());
-    lines.push("");
-  }
-
-  return lines.join("\n").trimEnd() + "\n";
+/** What to save: everything, what is about one milestone, or one answer. */
+interface SaveOptions {
+  nodeId?: string;
+  answer?: ReviewDecision;
+  submitToTerminal: boolean;
+  extra?: { dispatchRunnerId: string; dispatchModel?: string };
 }
 
-function collectEffectiveDecisions(
-  snapshot: WorkbenchSnapshot,
-  draftDecisions: Record<string, ReviewDecision>,
-): ReviewDecision[] {
-  const byId = new Map<string, ReviewDecision>();
-  for (const node of snapshot.nodes) {
-    for (const assumption of node.assumptionStates) {
-      const draft = draftDecisions[assumption.id];
-      const active = draft ?? assumption.decision;
-      if (active) {
-        byId.set(assumption.id, active);
-      }
-    }
-  }
-  return Array.from(byId.values());
-}
+const DANGER_BADGE =
+  "border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] text-[var(--pl-badge-danger-text)]";
+const WARN_BADGE =
+  "border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] text-[var(--pl-badge-warn-text)]";
+
+/** How many things wait. Red only when something is broken. */
+const CountBadge = ({ n, isBroken }: { n: number; isBroken: boolean }) =>
+  n > 0 && (
+    <span
+      className={`caption-3 shrink-0 rounded-full border px-1.5 py-0 tabular-nums ${
+        isBroken ? "border-transparent bg-[var(--pl-badge-danger-dot)] text-[#FFFFFF]" : WARN_BADGE
+      }`}
+    >
+      {n}
+    </span>
+  );
 
 export const App: React.FC = () => {
   const [locale, setLocale] = useState<Locale>(loadInitialLocale);
@@ -286,23 +162,17 @@ export const App: React.FC = () => {
     applyTheme(theme);
   }, [theme]);
 
-  const [snapshot, setSnapshot] = useState<WorkbenchSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<"fleet" | "map" | "focus">("map");
-  const userPickedTabRef = useRef(false);
+  const [viewMode, setViewMode] = useState<"fleet" | "map" | "home">("home");
+  /** What the panel on the home page shows. */
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const closePanel = useCallback(() => setOpened(null), []);
   const pendingSelectNodeIdRef = useRef<string | null>(null);
-  const [hostWorkspaceId, setHostWorkspaceId] = useState<string | null>(null);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
-  const [sseStatus, setSseStatus] = useState<SseStatus>("connecting");
-
-  const apiBase = useMemo(() => {
-    if (!activeWorkspaceId || !hostWorkspaceId || activeWorkspaceId === hostWorkspaceId) {
-      return "";
-    }
-    return `/api/fleet/proxy/${encodeURIComponent(activeWorkspaceId)}`;
-  }, [activeWorkspaceId, hostWorkspaceId]);
+  /** Null as long as the page shows the project its address belongs to. */
+  const [chosenId, setChosenId] = useState<string | null>(null);
+  const ownId = projectAt("") ?? null;
+  const activeWorkspaceId = chosenId ?? ownId;
+  const apiBase = chosenId === null || chosenId === ownId ? "" : baseOf(chosenId);
 
   const handleChangeLocale = useCallback((next: Locale) => {
     setLocale(next);
@@ -315,14 +185,32 @@ export const App: React.FC = () => {
   }, [locale, t.pageTitle]);
 
   const [draftDecisions, setDraftDecisions] = useState<Record<string, ReviewDecision>>({});
-  const [draftSignoffs, setDraftSignoffs] = useState<Record<string, NodeSignoff>>({});
-  const [clearedSignoffNodeIds, setClearedSignoffNodeIds] = useState<Set<string>>(() => new Set());
+  const [draftSignoffs, setDraftSignoffs] = useState<Drafts["verdicts"]>({});
   const [rawImpactNodeIds, setRawImpactNodeIds] = useState<string[]>([]);
+  const drafts = useMemo(
+    (): Drafts => ({ answers: draftDecisions, verdicts: draftSignoffs }),
+    [draftDecisions, draftSignoffs],
+  );
+  /** What was written with the other verdict, by milestone. */
+  const [asideNotes, setAsideNotes] = useState<Record<string, SetAside>>({});
+  /** What the owner wants to tell the AI in addition, by milestone, until it is dispatched. */
+  const [dispatchExtras, setDispatchExtras] = useState<Record<string, string>>({});
+  useUnsaved(Object.values(dispatchExtras).some((text) => text.trim() !== ""));
+  /** Which waiting examples go along when a milestone is accepted, by milestone. */
+  const [exampleChoices, setExampleChoices] = useState<Record<string, ExampleChoice>>({});
+  const [saveProblem, setSaveProblem] = useState<{ title: string; lines: string[] } | null>(null);
+  // What the page showed when each draft was started; a later refresh does not move it.
+  const seenAtRef = useRef(new Map<string, string | null>());
+  /** What a draft is about, for when that has left the plan. */
+  const draftNamesRef = useRef(new Map<string, string>());
+  const seenNotesRef = useRef("");
+  const savingRef = useRef(false);
+  const leavingPageRef = useRef(false);
   const [draftGeneralNotes, setDraftGeneralNotes] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [saveToast, setSaveToast] = useState<{
-    kind: "success" | "error";
+    kind: ToastKind;
     text: string;
     showCopyAction?: boolean;
     showDispatchAction?: boolean;
@@ -347,9 +235,6 @@ export const App: React.FC = () => {
   const fallbackTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const [terminalWaiterCount, setTerminalWaiterCount] = useState(0);
-  const [, setActivityFeed] = useState<ActivityEvent[]>([]);
-  const [fleet, setFleet] = useState<FleetServerStatus[]>([]);
   const [fleetOpen, setFleetOpen] = useState(false);
   const fleetContainerRef = useRef<HTMLDivElement | null>(null);
   const [notifyEnabled, setNotifyEnabled] = useState(false);
@@ -357,29 +242,10 @@ export const App: React.FC = () => {
   const [launchModalOpen, setLaunchModalOpen] = useState(false);
   const [deliveryModalOpen, setDeliveryModalOpen] = useState(false);
   const [contextModalOpen, setContextModalOpen] = useState(false);
-  const [contextHealth, setContextHealth] = useState<{
-    score: number;
-    status: "synced" | "attention" | "drifted";
-    issueCount: number;
-  } | null>(null);
   const prevAttentionRef = useRef<number | null>(null);
   const [verifyStreamByNode, setVerifyStreamByNode] = useState<Record<string, string>>({});
 
-  const mergeActivity = useCallback((incoming: ActivityEvent[]) => {
-    setActivityFeed((prev) => {
-      const seen = new Set<string>();
-      const merged: ActivityEvent[] = [];
-      for (const item of [...incoming, ...prev]) {
-        if (seen.has(item.id)) continue;
-        seen.add(item.id);
-        merged.push(item);
-        if (merged.length >= 30) break;
-      }
-      return merged;
-    });
-  }, []);
-
-  const showToast = useCallback((kind: "success" | "error", text: string) => {
+  const showToast = useCallback((kind: ToastKind, text: string) => {
     setSaveToast({ kind, text });
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
@@ -391,30 +257,6 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!snapshot) return;
-    let cancelled = false;
-    fetch(`${apiBase}/api/context?lang=${locale}`, { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) return null;
-        return (await res.json()) as ProjectContextSnapshot;
-      })
-      .then((ctx) => {
-        if (cancelled || !ctx) return;
-        setContextHealth({
-          score: ctx.health.score,
-          status: ctx.health.status,
-          issueCount: ctx.health.issues.length,
-        });
-      })
-      .catch(() => {
-        // Non-fatal: keep previous context health badge
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [snapshot, apiBase, locale]);
-
-  useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
@@ -422,209 +264,125 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const fetchState = useCallback(
-    async (isInitial = false) => {
-      if (isInitial) {
-        setLoading(true);
-        setLoadError(null);
-      }
-      try {
-        const res = await fetch(`${apiBase}/api/state`, { cache: "no-store" });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(body?.error ?? `HTTP ${res.status}`);
-        }
-        const next = (await res.json()) as WorkbenchSnapshot;
-        setSnapshot(next);
-        if (apiBase === "" && next.workspace?.id) {
-          setHostWorkspaceId((prev) => prev ?? next.workspace!.id);
-          setActiveWorkspaceId((prev) => prev ?? next.workspace!.id);
-        }
-        if (next.live) {
-          setTerminalWaiterCount(next.live.terminalWaiterCount);
-          mergeActivity(next.live.recentActivity);
-        }
-        setLoadError(null);
-        setSelectedNodeId((prev) => {
-          const pendingTarget = pendingSelectNodeIdRef.current;
-          if (pendingTarget && next.nodes.some((n) => n.id === pendingTarget)) {
-            pendingSelectNodeIdRef.current = null;
-            return pendingTarget;
-          }
-          if (prev && next.nodes.some((n) => n.id === prev)) {
-            return prev;
-          }
-          const firstAttention = next.nodes.find(
-            (n) =>
-              n.humanState === "needs_rework" ||
-              n.humanState === "needs_decision" ||
-              n.humanState === "ready_for_review",
-          );
-          return firstAttention?.id ?? next.nodes[0]?.id ?? null;
-        });
-      } catch (err: unknown) {
-        if (isInitial) {
-          setLoadError(err instanceof Error ? err.message : t.failedToLoadState);
-        }
-      } finally {
-        if (isInitial) {
-          setLoading(false);
-        }
-      }
+  const apiBaseRef = useRef(apiBase);
+  apiBaseRef.current = apiBase;
+
+  const isSeen = useIsSeen();
+  const {
+    fleet,
+    setFleet,
+    refresh: readFleet,
+    waiting: fleetWaiting,
+  } = useFleet({
+    locale,
+    place: !isSeen ? "unseen" : viewMode === "fleet" ? "shown" : "beside",
+  });
+  const rerun = useRerun({ apiBase, locale, onToast: showToast, onChanged: () => refresh() });
+  const feed = useProjectFeed({
+    apiBase,
+    locale,
+    // A run that was asked for here is followed to its end.
+    isSeen: isSeen || rerun.progress !== null || verifyingNodeId !== null,
+    onState: ({ nodes }) => {
+      const before = snapshot?.nodes ?? [];
+      const isPanelOpen = opened?.kind === "node";
+      // A new request does not take the place of the milestone somebody is reading about.
+      const wanted = isPanelOpen && before.length > 0 ? null : pendingSelectNodeIdRef.current;
+      const known = { selected: selectedNodeId, wanted, before };
+      const { selected, gone } = followSelection(nodes, known);
+      const isOnItsWay = selected !== wanted && gone === undefined;
+      pendingSelectNodeIdRef.current = isOnItsWay ? wanted : null;
+      setSelectedNodeId(selected);
+      if (gone === undefined || (viewMode !== "map" && !isPanelOpen)) return;
+      if (isPanelOpen) closePanel();
+      const listed = fleet.flatMap(({ attentionItems }) => attentionItems);
+      const { title = gone } =
+        before.find(({ id }) => id === gone) ?? listed.find(({ nodeId }) => nodeId === gone) ?? {};
+      showToast("info", fill(t.nodeGone, { title }));
     },
-    [apiBase, mergeActivity, t.failedToLoadState],
+    onActivity: rerun.note,
+    onOutput: (nodeId, text) =>
+      setVerifyStreamByNode((prev) => ({
+        ...prev,
+        [nodeId]: `${prev[nodeId] ?? ""}${text}`.slice(-16_000),
+      })),
+  });
+  const { snapshot, trouble, read, expect } = feed;
+  const refresh = () => {
+    void read();
+    void readFleet();
+  };
+  const contextHealth = useContextHealth({
+    apiBase,
+    locale,
+    isShown: viewMode === "map" && isSeen,
+    refreshKey: snapshot,
+  });
+
+  /** Changes something, and shows the state that comes with the answer. */
+  const change = async <T extends Partial<WorkbenchSnapshot> & { snapshot?: WorkbenchSnapshot }>(
+    route: string,
+    body: object,
+  ): Promise<T> => {
+    const show = expect();
+    const answer = await ask<T>({ apiBase, locale }, route, body);
+    const next = answer.nodes ? (answer as unknown as WorkbenchSnapshot) : answer.snapshot;
+    if (!next || !show(next)) void read();
+    void readFleet();
+    return answer;
+  };
+
+  const examples = useMemo(
+    () => getDemoExamples(snapshot?.examples ?? [], snapshot?.mode.demo ?? false, locale),
+    [snapshot, locale],
   );
-
-  useEffect(() => {
-    void fetchState(true);
-  }, [fetchState]);
-
-  // Real-time SSE updates without clobbering unsaved draft review decisions
-  useEffect(() => {
-    let source: EventSource | null = null;
-    try {
-      source = new EventSource(`${apiBase}/api/events`);
-      source.onopen = () => {
-        setSseStatus("live");
-      };
-      source.addEventListener("connected", (evt) => {
-        try {
-          const payload = JSON.parse((evt as MessageEvent).data) as {
-            terminalWaiterCount?: number;
-            recentActivity?: ActivityEvent[];
-          };
-          if (typeof payload.terminalWaiterCount === "number") {
-            setTerminalWaiterCount(payload.terminalWaiterCount);
-          }
-          if (Array.isArray(payload.recentActivity)) {
-            mergeActivity(payload.recentActivity);
-          }
-        } catch {
-          // Ignore malformed event payload
-        }
-      });
-      source.addEventListener("waiter-status", (evt) => {
-        try {
-          const payload = JSON.parse((evt as MessageEvent).data) as {
-            terminalWaiterCount?: number;
-          };
-          if (typeof payload.terminalWaiterCount === "number") {
-            setTerminalWaiterCount(payload.terminalWaiterCount);
-          }
-        } catch {
-          // Ignore malformed event payload
-        }
-      });
-      source.addEventListener("activity", (evt) => {
-        try {
-          const payload = JSON.parse((evt as MessageEvent).data) as ActivityEvent;
-          if (payload && typeof payload.id === "string") {
-            mergeActivity([payload]);
-          }
-        } catch {
-          // Ignore malformed event payload
-        }
-      });
-      source.addEventListener("verify-chunk", (evt) => {
-        try {
-          const payload = JSON.parse((evt as MessageEvent).data) as {
-            nodeId?: string;
-            chunk?: string;
-          };
-          if (payload.nodeId && typeof payload.chunk === "string") {
-            const nodeId = payload.nodeId;
-            const chunk = payload.chunk;
-            setVerifyStreamByNode((prev) => {
-              const combined = (prev[nodeId] ?? "") + chunk;
-              const capped =
-                combined.length > 16000 ? combined.slice(combined.length - 16000) : combined;
-              return { ...prev, [nodeId]: capped };
-            });
-          }
-        } catch {
-          // Ignore malformed event payload
-        }
-      });
-      source.addEventListener("review-submitted", () => {
-        void fetchState(false);
-      });
-      source.addEventListener("update", () => {
-        void fetchState(false);
-      });
-      source.onerror = () => {
-        setSseStatus("reconnecting");
-      };
-    } catch {
-      setSseStatus("reconnecting");
-    }
-
-    return () => {
-      source?.close();
-    };
-  }, [apiBase, fetchState, mergeActivity]);
 
   const savedGeneralNotes = snapshot?.review?.generalNotes ?? "";
   const displayedGeneralNotes =
     draftGeneralNotes !== null
       ? draftGeneralNotes
       : getDemoGeneralNotes(savedGeneralNotes, snapshot?.mode.demo ?? false, locale);
-  const effectiveGeneralNotes = draftGeneralNotes ?? savedGeneralNotes;
 
-  const isDirty = useMemo(() => {
-    if (!snapshot) return false;
-    if (clearedSignoffNodeIds.size > 0) return true;
-    if (draftGeneralNotes !== null && draftGeneralNotes !== savedGeneralNotes) {
-      return true;
-    }
-    for (const node of snapshot.nodes) {
-      for (const a of node.assumptionStates) {
-        const draft = draftDecisions[a.id];
-        if (draft && !isDecisionEqual(draft, a.decision)) {
-          return true;
-        }
-      }
-      const draftSignoff = draftSignoffs[node.id];
-      if (draftSignoff && (node.signoffStale || !isSignoffEqual(draftSignoff, node.humanSignoff))) {
-        return true;
-      }
-    }
-    return false;
-  }, [
-    snapshot,
-    draftDecisions,
-    draftSignoffs,
-    clearedSignoffNodeIds,
-    draftGeneralNotes,
-    savedGeneralNotes,
-  ]);
+  const homeless = useMemo(
+    () =>
+      snapshot
+        ? [
+            ...listHomeless(
+              t,
+              snapshot,
+              {
+                ...{ answers: draftDecisions, signoffs: draftSignoffs },
+                ...{ aside: asideNotes, extras: dispatchExtras },
+              },
+              draftNamesRef.current,
+            ),
+            ...listHomelessExamples(keptDrafts, snapshot.examples ?? [], listCardIds(snapshot)),
+          ]
+        : [],
+    [snapshot, draftDecisions, draftSignoffs, asideNotes, dispatchExtras, t],
+  );
+
+  /** Whether there is something that can be saved. */
+  const hasChanges = useMemo(
+    () =>
+      snapshot !== null &&
+      ((draftGeneralNotes !== null && draftGeneralNotes !== savedGeneralNotes) ||
+        snapshot.nodes.some((node) => findUnsaved(node, drafts))),
+    [snapshot, drafts, draftGeneralNotes, savedGeneralNotes],
+  );
+  const isDirty = hasChanges || homeless.length > 0;
+  const hasAsideNotes = Object.keys(asideNotes).length > 0;
 
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!isDirty) return;
+      if (leavingPageRef.current) return;
+      if (!isDirty && !hasAsideNotes && !hasUnsavedText()) return;
       e.preventDefault();
       e.returnValue = "";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [isDirty]);
-
-  // Escape closes modals
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (copyFallbackText !== null) {
-        setCopyFallbackText(null);
-      } else if (pendingVerifyNode !== null) {
-        setPendingVerifyNode(null);
-      } else if (driftModalFile !== null) {
-        setDriftModalFile(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [copyFallbackText, pendingVerifyNode, driftModalFile]);
+  }, [isDirty, hasAsideNotes]);
 
   // Auto-select fallback textarea when shown
   useEffect(() => {
@@ -646,19 +404,8 @@ export const App: React.FC = () => {
     });
     setDriftRawDiffOpen(true);
 
-    fetch(
-      `${apiBase}/api/scope/explain?file=${encodeURIComponent(driftModalFile)}&lang=${locale}`,
-      { cache: "no-store" },
-    )
-      .then(async (res) => {
-        if (!res.ok) {
-          const payload = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(payload?.error ?? `HTTP ${res.status}`);
-        }
-        return (await res.json()) as ScopeDriftExplanation;
-      })
+    const route = `/api/scope/explain?file=${encodeURIComponent(driftModalFile)}`;
+    ask<ScopeDriftExplanation>({ apiBase, locale }, route)
       .then((data) => {
         if (!cancelled) {
           setDriftDiffState({
@@ -676,7 +423,7 @@ export const App: React.FC = () => {
         if (!cancelled) {
           setDriftDiffState({
             loading: false,
-            error: err instanceof Error ? err.message : t.toastDiffLoadFailed,
+            error: reasonOf(err),
             diff: "",
             explanation: null,
           });
@@ -686,17 +433,42 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [apiBase, driftModalFile, locale, selectedNodeId, snapshot?.nodes, t.toastDiffLoadFailed]);
+    // Not again when the project changes: that would undo what the owner has just chosen in it.
+  }, [apiBase, driftModalFile, locale]);
+
+  const stamp = useCallback(
+    (key: string, name: string | undefined) => {
+      if (name) draftNamesRef.current.set(key, name);
+      if (!seenAtRef.current.has(key)) {
+        seenAtRef.current.set(key, snapshot?.review?.reviewedAt ?? null);
+      }
+    },
+    [snapshot],
+  );
+
+  const handleChangeGeneralNotes = useCallback(
+    (notes: string) => {
+      if (draftGeneralNotes === null) seenNotesRef.current = savedGeneralNotes;
+      setDraftGeneralNotes(notes);
+    },
+    [draftGeneralNotes, savedGeneralNotes],
+  );
+
+  const dropAsideNotes = (nodeId: string) => setAsideNotes(({ [nodeId]: _, ...others }) => others);
 
   const handleUpdateDecision = useCallback(
     (decision: ReviewDecision) => {
+      // If user reverted back to exact saved decision, clean up draft key
+      const asked = snapshot?.nodes
+        .flatMap((n) => n.assumptionStates)
+        .find((a) => a.id === decision.assumptionId);
+      const reverted = isDecisionEqual(decision, asked?.decision);
+      const key = `d:${decision.assumptionId}`;
+      if (reverted) seenAtRef.current.delete(key);
+      else stamp(key, asked?.statement);
       setDraftDecisions((prev) => {
         const next = { ...prev };
-        // If user reverted back to exact saved decision, clean up draft key
-        const saved = snapshot?.nodes
-          .flatMap((n) => n.assumptionStates)
-          .find((a) => a.id === decision.assumptionId)?.decision;
-        if (isDecisionEqual(decision, saved)) {
+        if (reverted) {
           delete next[decision.assumptionId];
         } else {
           next[decision.assumptionId] = decision;
@@ -704,375 +476,456 @@ export const App: React.FC = () => {
         return next;
       });
     },
-    [snapshot],
+    [snapshot, stamp],
   );
 
+  /** Null takes the saved verdict back, undefined goes back to it. */
   const handleUpdateSignoff = useCallback(
-    (signoff: NodeSignoff | null, nodeId: string) => {
-      const targetNode = snapshot?.nodes.find((n) => n.id === nodeId);
-      const saved = targetNode?.humanSignoff;
-      if (!signoff) {
-        setDraftSignoffs((prev) => {
-          const next = { ...prev };
-          delete next[nodeId];
-          return next;
-        });
-        if (saved) {
-          setClearedSignoffNodeIds((prev) => {
-            const next = new Set(prev);
-            next.add(nodeId);
-            return next;
-          });
-        }
-        return;
-      }
-      setClearedSignoffNodeIds((prev) => {
-        if (!prev.has(nodeId)) return prev;
-        const next = new Set(prev);
-        next.delete(nodeId);
-        return next;
-      });
-      setDraftSignoffs((prev) => {
-        const next = { ...prev };
-        if (!targetNode?.signoffStale && isSignoffEqual(signoff, saved)) {
-          delete next[nodeId];
-        } else {
-          next[nodeId] = signoff;
-        }
-        return next;
+    (nodeId: string, verdict?: NodeSignoff | null) => {
+      const node = snapshot?.nodes.find(({ id }) => id === nodeId);
+      if (!node) return;
+      const verdicts: Drafts["verdicts"] = verdict === undefined ? {} : { [nodeId]: verdict };
+      const isChange = findUnsaved(node, { answers: {}, verdicts }) !== undefined;
+      const key = `s:${nodeId}`;
+      if (isChange) stamp(key, node.title);
+      else seenAtRef.current.delete(key);
+      if (verdict === undefined) dropAsideNotes(nodeId);
+      setDraftSignoffs(({ [nodeId]: _, ...others }) =>
+        isChange ? { ...others, ...verdicts } : others,
+      );
+      setExampleChoices((prev) => {
+        const choice = prev[nodeId];
+        const isAccepting = isChange && verdict?.action === "accepted";
+        return {
+          ...prev,
+          [nodeId]: isAccepting
+            ? markSeen(choice, listWaiting(examples, node))
+            : { ticks: choice?.ticks ?? {} },
+        };
       });
     },
-    [snapshot],
+    [snapshot, stamp, examples],
   );
 
-  const effectiveDraftSignoffs = useMemo(() => {
-    const merged: Record<string, NodeSignoff | undefined> = {
-      ...draftSignoffs,
-    };
-    for (const clearedId of clearedSignoffNodeIds) {
-      if (!(clearedId in merged)) {
-        merged[clearedId] = undefined;
-      }
-    }
-    return merged;
-  }, [draftSignoffs, clearedSignoffNodeIds]);
+  const handleChooseVerdict = (nodeId: string, action: NodeSignoffAction) => {
+    const node = snapshot?.nodes.find(({ id }) => id === nodeId);
+    if (!node) return;
+    const { verdict, aside } = chooseVerdict(
+      node,
+      action,
+      draftSignoffs[nodeId],
+      asideNotes[nodeId],
+    );
+    dropAsideNotes(nodeId);
+    if (Object.keys(aside).length > 0) setAsideNotes((prev) => ({ ...prev, [nodeId]: aside }));
+    handleUpdateSignoff(nodeId, verdict);
+  };
 
-  const collectEffectiveSignoffs = useCallback(
-    (
-      snap: WorkbenchSnapshot,
-      drafts: Record<string, NodeSignoff>,
-      clearedIds: Set<string>,
-    ): NodeSignoff[] => {
-      const byId = new Map<string, NodeSignoff>();
-      for (const node of snap.nodes) {
-        if (node.id in drafts) {
-          byId.set(node.id, drafts[node.id]!);
-        } else if (!clearedIds.has(node.id) && node.humanSignoff) {
-          byId.set(node.id, node.humanSignoff);
+  const handleTickExample = useCallback(
+    (example: ExampleView, isOn: boolean) => {
+      if (!selectedNodeId) return;
+      setExampleChoices((prev) => ({
+        ...prev,
+        [selectedNodeId]: setTick(prev[selectedNodeId], example, isOn),
+      }));
+    },
+    [selectedNodeId],
+  );
+
+  /** The version the owner accepted has a successor that says the same. */
+  const handleExamplesChanged = (own?: OwnChange) => {
+    if (own) {
+      setExampleChoices((prev) =>
+        Object.fromEntries(
+          Object.entries(prev).map(([id, choice]) => [id, followOwnChange(choice, own)]),
+        ),
+      );
+    }
+    refresh();
+  };
+
+  /** False when the owner has to copy it by hand. Throws when a text that was awaited never came. */
+  const copyTextToClipboard = useCallback(
+    async (source: string | Promise<string>): Promise<boolean> => {
+      try {
+        if (typeof source === "string") {
+          await navigator.clipboard.writeText(source);
+        } else {
+          // Safari only allows this right after the click, so the text may still be on its way.
+          const item = new ClipboardItem({
+            "text/plain": source.then((text) => new Blob([text], { type: "text/plain" })),
+          });
+          await navigator.clipboard.write([item]);
         }
+        return true;
+      } catch {
+        // Not allowed, or an older browser.
       }
-      return Array.from(byId.values());
+      setCopyFallbackText(await source);
+      return false;
     },
     [],
   );
 
-  const copyTextToClipboard = useCallback(async (text: string): Promise<boolean> => {
-    if (
-      typeof navigator !== "undefined" &&
-      navigator.clipboard &&
-      typeof navigator.clipboard.writeText === "function"
-    ) {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        // Fall through to fallback modal
-      }
+  /** The review as an agent gets it. That is about what is saved, so the rest is saved first. */
+  const readFeedback = async (): Promise<string> => {
+    if (hasChanges && !(await submitReview({ submitToTerminal: false }))) {
+      throw new Error(t.copyNotSaved);
     }
-    setCopyFallbackText(text);
-    return false;
+    const { feedback } = await ask<{ feedback: string }>({ apiBase, locale }, "/api/feedback");
+    return feedback;
+  };
+
+  const handleCopyFeedback = async () => {
+    try {
+      if (await copyTextToClipboard(readFeedback())) showToast("success", t.toastPromptCopied);
+    } catch (err: unknown) {
+      showToast("error", reasonOf(err));
+    }
+  };
+
+  const dropDraft = (key: string) => {
+    const id = key.slice(2);
+    const without = <T,>(drafts: Record<string, T>) => {
+      const { [id]: _, ...rest } = drafts;
+      return rest;
+    };
+    seenAtRef.current.delete(key);
+    if (key.startsWith("d:")) setDraftDecisions(without);
+    else if (key.startsWith("s:")) setDraftSignoffs(without);
+    else if (key.startsWith("a:")) setAsideNotes(without);
+    else if (key.startsWith("x:")) setDispatchExtras(without);
+    else {
+      dropKeptDrafts(key);
+      void read();
+    }
+  };
+
+  const discardDrafts = useCallback(() => {
+    setDraftDecisions({});
+    setDraftSignoffs({});
+    setDraftGeneralNotes(null);
+    setAsideNotes({});
+    setDispatchExtras({});
+    setExampleChoices({});
+    dropKeptDrafts();
+    setSaveProblem(null);
+    seenAtRef.current.clear();
+    draftNamesRef.current.clear();
   }, []);
 
-  const handleCopyPromptOnly = useCallback(async () => {
-    if (!snapshot) return;
-    const decisionsToSend = collectEffectiveDecisions(snapshot, draftDecisions);
-    const signoffsToSend = collectEffectiveSignoffs(snapshot, draftSignoffs, clearedSignoffNodeIds);
-    const prompt = buildAgentPrompt(
-      snapshot,
-      decisionsToSend,
-      signoffsToSend,
-      displayedGeneralNotes,
-      locale,
-    );
-    const copied = await copyTextToClipboard(prompt);
-    if (copied) {
-      showToast("success", t.toastPromptCopied);
+  /**
+   * Saves only what the owner touched here (all of it, one milestone's, or one
+   * answer), each entry with what the page showed when they started on it. Drafts
+   * stay unless the server says they were saved.
+   */
+  const save = async (options: SaveOptions): Promise<WorkbenchSnapshot | null> => {
+    if (!snapshot) return null;
+    const { nodeId, answer, submitToTerminal, extra } = options;
+    const seenAt = (key: string) => seenAtRef.current.get(key) ?? null;
+    const decisions: ReviewDecision[] = answer ? [answer] : [];
+    const verdicts: Drafts["verdicts"] = {};
+    for (const node of snapshot.nodes) {
+      if (answer || (nodeId && node.id !== nodeId)) continue;
+      const { answers = [], verdict } = findUnsaved(node, drafts) ?? {};
+      decisions.push(...answers);
+      if (verdict !== undefined) verdicts[node.id] = verdict;
     }
-  }, [
-    snapshot,
-    draftDecisions,
-    draftSignoffs,
-    clearedSignoffNodeIds,
-    collectEffectiveSignoffs,
-    displayedGeneralNotes,
-    locale,
-    copyTextToClipboard,
-    showToast,
-    t.toastPromptCopied,
-  ]);
+    const signoffs = Object.values(verdicts).filter((verdict) => verdict !== null);
+    const cleared = Object.keys(verdicts).filter((id) => verdicts[id] === null);
+    const notes =
+      !nodeId && !answer && draftGeneralNotes !== null && draftGeneralNotes !== savedGeneralNotes
+        ? draftGeneralNotes
+        : null;
+    const canChangeExamples = !snapshot.mode.demo && !snapshot.mode.readonly;
+    const agreed = snapshot.nodes
+      .filter(({ id }) => signoffs.some((s) => s.nodeId === id && s.action === "accepted"))
+      .flatMap((node) => toConfirm(listWaiting(examples, node), exampleChoices[node.id]));
 
-  const handleConfirmAndSend = useCallback(async () => {
-    if (!snapshot || saving) return;
-
-    const decisionsToSend = collectEffectiveDecisions(snapshot, draftDecisions);
-    const signoffsToSend = collectEffectiveSignoffs(snapshot, draftSignoffs, clearedSignoffNodeIds);
-    const clearNodeSignoffs = Array.from(clearedSignoffNodeIds);
-
-    if (snapshot.mode.readonly) {
-      await handleCopyPromptOnly();
-      return;
-    }
-
+    savingRef.current = true;
     setSaving(true);
     try {
-      const res = await fetch(`${apiBase}/api/review`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          decisions: decisionsToSend,
-          nodeSignoffs: signoffsToSend,
-          ...(clearNodeSignoffs.length > 0 ? { clearNodeSignoffs } : {}),
-          generalNotes: effectiveGeneralNotes,
-          submitToTerminal: true,
-          locale,
-        }),
-      });
-      if (!res.ok) {
-        const payload = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(payload?.error ?? `HTTP ${res.status}`);
-      }
-      const updated = (await res.json()) as WorkbenchSnapshot;
-      setSnapshot(updated);
-      if (updated.live) {
-        setTerminalWaiterCount(updated.live.terminalWaiterCount);
-        mergeActivity(updated.live.recentActivity);
-      }
-      setDraftDecisions({});
-      setDraftSignoffs({});
-      setClearedSignoffNodeIds(new Set());
-      setDraftGeneralNotes(null);
-      void fetchFleet();
-
-      const reapedCount = (updated.reapedTerminals ?? []).filter((r) => r.ok).length;
-      const reapedSuffix =
-        reapedCount > 0
-          ? ` · ${t.terminalReapedToastPrefix}${reapedCount}${t.terminalReapedToastSuffix}`
-          : "";
-      const delivered = updated.delivery?.deliveredToWaiters ?? 0;
-      const feedbackPath = updated.delivery?.feedbackPath;
-      if (delivered > 0) {
-        showToast(
-          "success",
-          `${t.toastDeliveredToWaitersPrefix}${delivered}${t.toastDeliveredToWaitersSuffix}${reapedSuffix}`,
+      if (canChangeExamples && agreed.length > 0) {
+        const { refusal } = await changeExamples(
+          { apiBase, locale },
+          { action: "confirm", items: agreed },
         );
-      } else if (updated.mode.demo) {
-        showToast("success", t.toastConfirmedDemo);
-      } else if (feedbackPath) {
-        setSaveToast({
-          kind: "success",
-          text: `${t.toastConfirmedSavedPrefix}${feedbackPath}${reapedSuffix}`,
-          showCopyAction: true,
-          showDispatchAction: true,
-        });
-      } else {
-        showToast("success", `${t.toastSavedAndCopied}${reapedSuffix}`);
+        if (refusal) {
+          await explainExamples(refusal, agreed);
+          return null;
+        }
       }
+      const show = expect();
+      const updated = await ask<WorkbenchSnapshot>({ apiBase, locale }, "/api/review", {
+        decisions: decisions.map((d) => ({ ...d, seenAt: seenAt(`d:${d.assumptionId}`) })),
+        nodeSignoffs: signoffs.map((s) => ({ ...s, seenAt: seenAt(`s:${s.nodeId}`) })),
+        ...(cleared.length > 0
+          ? {
+              clearNodeSignoffs: cleared.map((id) => ({ nodeId: id, seenAt: seenAt(`s:${id}`) })),
+            }
+          : {}),
+        ...(notes !== null ? { generalNotes: notes, seenGeneralNotes: seenNotesRef.current } : {}),
+        submitToTerminal,
+        locale,
+        ...extra,
+      });
+      if (apiBaseRef.current !== apiBase) return updated;
+      const savedAt = updated.review?.reviewedAt ?? null;
+      /** Anything edited while the save was on its way stays a draft, now based on this save. */
+      const without = <T,>(prev: Record<string, T>, sent: Record<string, T>, kind: string) => {
+        const next = { ...prev };
+        for (const id of Object.keys(sent)) {
+          const key = `${kind}:${id}`;
+          if (next[id] !== sent[id]) seenAtRef.current.set(key, savedAt);
+          else {
+            delete next[id];
+            seenAtRef.current.delete(key);
+          }
+        }
+        return next;
+      };
+      const answers = Object.fromEntries(decisions.map((d) => [d.assumptionId, d]));
+      let isShown = false;
+      // At once, so that a save that waits for this one goes by what is left.
+      flushSync(() => {
+        isShown = show(updated);
+        setDraftDecisions((prev) => without(prev, answers, "d"));
+        setDraftSignoffs((prev) => without(prev, verdicts, "s"));
+        for (const id of Object.keys(verdicts)) {
+          dropAsideNotes(id);
+          setExampleChoices(({ [id]: _, ...rest }) => rest);
+        }
+        if (notes !== null) {
+          seenNotesRef.current = updated.review?.generalNotes ?? "";
+          setDraftGeneralNotes((prev) => (prev === notes ? null : prev));
+        }
+      });
+      if (!isShown) await read();
+      void readFleet();
+      return updated;
     } catch (err: unknown) {
-      showToast("error", err instanceof Error ? err.message : t.toastSaveFailed);
+      const { code, conflicts = [] } = err instanceof ServiceError ? err.answer : {};
+      if (code === "REVIEW_CONFLICT") await explainConflicts(conflicts);
+      else {
+        const title =
+          code === "REVIEW_BUSY"
+            ? t.saveBusy
+            : code === "REVIEW_NOT_RECORDED"
+              ? t.saveNotRecorded
+              : `${t.saveFailedPrefix}${reasonOf(err)}`;
+        setSaveProblem({ title, lines: [] });
+      }
+      return null;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
-  }, [
-    snapshot,
-    saving,
-    draftDecisions,
-    draftSignoffs,
-    clearedSignoffNodeIds,
-    collectEffectiveSignoffs,
-    effectiveGeneralNotes,
-    locale,
-    t,
-    handleCopyPromptOnly,
-    mergeActivity,
-    showToast,
-  ]);
+  };
+  // When its turn comes, a save goes by the drafts that are left then.
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  const [saveInTurn] = useState(inTurn);
+  const submitReview = (options: SaveOptions): Promise<WorkbenchSnapshot | null> => {
+    // Not later: by then this can say why the one before it failed.
+    setSaveProblem(null);
+    return saveInTurn(async () =>
+      apiBaseRef.current === apiBase ? saveRef.current(options) : null,
+    );
+  };
 
-  const handleQuickDispatchFeedback = useCallback(async () => {
+  /** Nothing was saved: name the examples that are not what the owner accepted any more. */
+  const explainExamples = async (refusal: Refusal, sent: Array<{ id: string; base: string }>) => {
+    const latest = isOutdated(refusal) ? await read() : null;
+    const lines = listMoved(t, sent, { shown: examples, latest: latest?.examples ?? [] });
+    if (!latest || lines.length === 0) {
+      setSaveProblem({
+        title: refusal.code ? `${t.exAcceptRefused}${refusal.text}` : refusal.text,
+        lines: refusal.detail ? [refusal.detail] : [],
+      });
+      return;
+    }
+    setExampleChoices((prev) =>
+      Object.fromEntries(
+        Object.entries(prev).map(([id, choice]) => [
+          id,
+          choice.seen ? updateSeen(choice, latest.examples ?? []) : choice,
+        ]),
+      ),
+    );
+    setSaveProblem({ title: t.exAcceptChanged, lines });
+  };
+
+  /** Someone else saved first: show what stands now; the next click knowingly replaces it. */
+  const explainConflicts = async (conflicts: ReviewConflict[]) => {
+    const latest = await read();
+    if (!latest || !snapshot) {
+      setSaveProblem({ title: `${t.saveFailedPrefix}${t.offline}`, lines: [] });
+      return;
+    }
+    const lines = conflicts.map((conflict) => {
+      const { kind, id = "" } = conflict;
+      if (kind === "notes") {
+        seenNotesRef.current = latest.review?.generalNotes ?? "";
+      } else {
+        const key = `${kind === "signoff" ? "s" : "d"}:${id}`;
+        seenAtRef.current.set(key, latest.review?.reviewedAt ?? null);
+      }
+      if (kind === "decision") setDraftDecisions((prev) => rebaseAnswer(prev, id, latest));
+      return explainConflict(t, conflict, {
+        shown: snapshot,
+        latest,
+        answer: draftDecisions[id],
+      });
+    });
+    setSaveProblem({ title: t.saveConflict, lines });
+  };
+
+  /** Nobody is working on it yet: stays on screen with the ways to hand the feedback over. */
+  const offerHandOver = (kind: ToastKind, text: string) => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    setSaveToast({ kind, text, showCopyAction: true, showDispatchAction: true });
+  };
+
+  /** `isForAgent`: something was saved that somebody has to work on. */
+  const showSaved = (updated: WorkbenchSnapshot, isForAgent = true) => {
+    const reapedCount = (updated.reapedTerminals ?? []).filter((r) => r.ok).length;
+    const reapedSuffix =
+      reapedCount > 0
+        ? ` · ${t.terminalReapedToastPrefix}${reapedCount}${t.terminalReapedToastSuffix}`
+        : "";
+    if (updated.mode.demo) {
+      showToast("success", t.toastConfirmedDemo);
+      return;
+    }
+    const dispatch = updated.delivery?.dispatch;
+    if (!dispatch || (dispatch.status === "inbox" && !isForAgent)) {
+      showToast("success", `${t.reviewSaved}${reapedSuffix}`);
+      return;
+    }
+    const { kind, text } = describeDispatch(t, dispatch);
+    // It is in the review, and in no inbox.
+    const outcome = dispatch.status === "inbox" ? t.dispatchNobody : text;
+    const message = `${t.reviewSaved}${outcome}${reapedSuffix}`;
+    if (dispatch.status === "waiting_terminal" || dispatch.status === "sent") {
+      showToast(kind, message);
+    } else offerHandOver(kind, message);
+  };
+
+  const handleConfirmAndSend = async () => {
+    if (!snapshot || savingRef.current) return;
+    if (snapshot.mode.readonly) {
+      await handleCopyFeedback();
+      return;
+    }
+    setSaveToast(null);
+    const isForAgent =
+      Object.values(draftSignoffs).some((verdict) => verdict?.action === "rework") ||
+      Object.keys(draftDecisions).length > 0 ||
+      draftGeneralNotes !== null;
+    const updated = await submitReview({ submitToTerminal: true });
+    if (updated) showSaved(updated, isForAgent);
+  };
+
+  const handleSaveNodeDrafts = async (nodeId: string) =>
+    (await submitReview({ nodeId, submitToTerminal: false })) !== null;
+
+  /** Saves one answer at once. When that fails, it stays on the page like any other draft. */
+  const handleDecide = async (decision: ReviewDecision) => {
+    handleUpdateDecision(decision);
+    const updated = await submitReview({ answer: decision, submitToTerminal: false });
+    if (updated) showToast("success", feed.waiting > 0 ? t.homeSavedWaiting : t.reviewSaved);
+  };
+
+  const handleQuickDispatchFeedback = async () => {
     if (!snapshot || snapshot.mode.demo || snapshot.mode.readonly) return;
     try {
-      const runnersRes = await fetch(`${apiBase}/api/runners?lang=${locale}`, {
-        cache: "no-store",
-      });
-      if (!runnersRes.ok) return;
-      const runnersData = (await runnersRes.json()) as {
-        runners?: RunnerInfo[];
-      };
-      const available = (runnersData.runners ?? []).filter(
-        (r) => r.available && r.kind !== "terminal",
-      );
-      const prefId = loadPreferredRunnerId();
-      const chosen = (prefId && available.find((r) => r.id === prefId)) || available[0];
-      if (!chosen) return;
-      const prefModel = chosen.supportsModelSelection ? loadPreferredRunnerModel(chosen.id) : "";
-      const res = await fetch(`${apiBase}/api/review`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          decisions: collectEffectiveDecisions(snapshot, draftDecisions),
-          nodeSignoffs: collectEffectiveSignoffs(snapshot, draftSignoffs, clearedSignoffNodeIds),
-          generalNotes: effectiveGeneralNotes,
-          submitToTerminal: true,
-          locale,
-          dispatchRunnerId: chosen.id,
-          ...(prefModel ? { dispatchModel: prefModel } : {}),
-        }),
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as WorkbenchSnapshot;
-      setSnapshot(data);
-      const label = data.delivery?.dispatchedRunnerLabel ?? chosen.label;
-      showToast("success", `${t.dispatchToastOk} ${label}`);
-      void fetchFleet();
-    } catch (err: unknown) {
-      showToast("error", err instanceof Error ? err.message : t.unknownError);
-    }
-  }, [
-    snapshot,
-    apiBase,
-    draftDecisions,
-    draftSignoffs,
-    clearedSignoffNodeIds,
-    collectEffectiveSignoffs,
-    effectiveGeneralNotes,
-    locale,
-    showToast,
-    t.dispatchToastOk,
-    t.unknownError,
-  ]);
-
-  const executeVerify = useCallback(
-    async (node: ReconciledNode) => {
-      setVerifyError(null);
-      setVerifyingNodeId(node.id);
-      setVerifyStreamByNode((prev) => ({ ...prev, [node.id]: "" }));
-      try {
-        const res = await fetch(`${apiBase}/api/verify`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ nodeId: node.id }),
-        });
-        if (!res.ok) {
-          const payload = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(payload?.error ?? `HTTP ${res.status}`);
-        }
-        const data = (await res.json()) as VerifyResponse;
-        const exitCode = data.run?.exitCode;
-        showToast(
-          exitCode === 0 ? "success" : "error",
-          `${t.toastVerifiedPrefix} ${node.id}: ${t.toastVerifyExitLabel} ${exitCode ?? "?"}`,
-        );
-        await fetchState(false);
-        void fetchFleet();
-      } catch (err: unknown) {
-        setVerifyError(err instanceof Error ? err.message : t.toastVerifyFailed);
-      } finally {
-        setVerifyingNodeId(null);
-      }
-    },
-    [fetchState, showToast, t],
-  );
-
-  const handleRequestVerify = useCallback(
-    (node: ReconciledNode) => {
-      if (!node.verifyCmd) return;
-      if (confirmedCmdsRef.current.has(node.verifyCmd)) {
-        void executeVerify(node);
+      const { runners = [] } = await ask<RunnersResponse>({ apiBase, locale }, "/api/runners");
+      const chosen = presetRunner(runners.filter(({ kind }) => kind !== "terminal"));
+      if (!chosen) {
+        showToast("info", t.dispatchNobody);
         return;
       }
-      setPendingVerifyNode(node);
-    },
-    [executeVerify],
-  );
+      const prefModel = chosen.supportsModelSelection ? loadPreferredRunnerModel(chosen.id) : "";
+      const updated = await submitReview({
+        submitToTerminal: true,
+        extra: {
+          dispatchRunnerId: chosen.id,
+          ...(prefModel ? { dispatchModel: prefModel } : {}),
+        },
+      });
+      if (updated) showSaved(updated);
+    } catch (err: unknown) {
+      showToast("error", reasonOf(err));
+    }
+  };
 
-  const handleConfirmVerify = useCallback(() => {
+  /** Puts away a lost verdict, or a task an AI did not do. */
+  const handlePutAway = async (id: string) => {
+    try {
+      await change("/api/review/handled", { eventIds: [id] });
+    } catch (err: unknown) {
+      showToast("error", `${t.saveFailedPrefix}${reasonOf(err)}`);
+      await read();
+    }
+  };
+
+  const executeVerify = async (node: ReconciledNode) => {
+    setVerifyError(null);
+    setVerifyingNodeId(node.id);
+    setVerifyStreamByNode((prev) => ({ ...prev, [node.id]: "" }));
+    try {
+      const target = { apiBase, locale };
+      const { run } = await ask<VerifyResponse>(target, "/api/verify", { nodeId: node.id });
+      const isPassed = run?.exitCode === 0;
+      const hadFailed = (node.latestEvidence?.exitCode ?? 0) !== 0;
+      const said = isPassed ? t.checkPassed : hadFailed ? t.checkStillFails : t.checkFailed;
+      showToast(isPassed ? "success" : "error", fill(said, { title: node.title }));
+    } catch (err: unknown) {
+      const problem = `${t.checkNotRun}${reasonOf(err)}`;
+      setVerifyError(problem);
+      showToast("error", problem);
+    }
+    void readFleet();
+    await read();
+    setVerifyingNodeId(null);
+  };
+
+  const handleRequestVerify = (node: ReconciledNode) => {
+    if (!node.verifyCmd) return;
+    if (confirmedCmdsRef.current.has(node.verifyCmd)) void executeVerify(node);
+    else setPendingVerifyNode(node);
+  };
+
+  const handleConfirmVerify = () => {
     if (!pendingVerifyNode?.verifyCmd) return;
     confirmedCmdsRef.current.add(pendingVerifyNode.verifyCmd);
     persistConfirmedCommands(confirmedCmdsRef.current);
-    const nodeToRun = pendingVerifyNode;
     setPendingVerifyNode(null);
-    void executeVerify(nodeToRun);
-  }, [pendingVerifyNode, executeVerify]);
+    void executeVerify(pendingVerifyNode);
+  };
 
-  const handleAcceptScopeFile = useCallback(
-    async (file: string, targetNodeId?: string) => {
-      if (!snapshot || snapshot.mode.demo || snapshot.mode.readonly) return;
-      const nodeIdToUse = targetNodeId || selectedNodeId;
-      try {
-        const res = await fetch(`${apiBase}/api/scope/accept`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            file,
-            ...(nodeIdToUse ? { nodeId: nodeIdToUse } : {}),
-          }),
-        });
-        if (!res.ok) {
-          const payload = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(payload?.error ?? `HTTP ${res.status}`);
-        }
-        const updated = (await res.json()) as WorkbenchSnapshot;
-        setSnapshot(updated);
-        if (updated.live) {
-          mergeActivity(updated.live.recentActivity);
-        }
-        showToast("success", `${t.toastScopeAcceptedPrefix}${file}`);
-      } catch (err: unknown) {
-        showToast("error", err instanceof Error ? err.message : t.toastScopeActionFailed);
-      }
-    },
-    [apiBase, snapshot, selectedNodeId, mergeActivity, showToast, t],
-  );
+  const canWrite = Boolean(snapshot && !snapshot.mode.demo && !snapshot.mode.readonly);
 
-  const handleRebaseScope = useCallback(async () => {
-    if (!snapshot || snapshot.mode.demo || snapshot.mode.readonly) return;
+  const handleAcceptScopeFile = async (file: string, targetNodeId?: string) => {
+    if (!canWrite) return;
+    const nodeId = targetNodeId || selectedNodeId;
     try {
-      const res = await fetch(`${apiBase}/api/scope/rebase`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      if (!res.ok) {
-        const payload = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(payload?.error ?? `HTTP ${res.status}`);
-      }
-      const updated = (await res.json()) as WorkbenchSnapshot;
-      setSnapshot(updated);
-      if (updated.live) {
-        mergeActivity(updated.live.recentActivity);
-      }
-      showToast("success", `${t.toastScopeRebasedPrefix}${updated.git.baseRef.slice(0, 7)}`);
+      await change("/api/scope/accept", { file, ...(nodeId ? { nodeId } : {}) });
+      showToast("success", `${t.toastScopeAcceptedPrefix}${file}`);
     } catch (err: unknown) {
-      showToast("error", err instanceof Error ? err.message : t.toastScopeActionFailed);
+      showToast("error", reasonOf(err));
     }
-  }, [snapshot, mergeActivity, showToast, t]);
+  };
+
+  const handleRebaseScope = async () => {
+    if (!canWrite) return;
+    try {
+      const { git } = await change<WorkbenchSnapshot>("/api/scope/rebase", {});
+      showToast("success", `${t.toastScopeRebasedPrefix}${git.baseRef.slice(0, 7)}`);
+    } catch (err: unknown) {
+      showToast("error", reasonOf(err));
+    }
+  };
 
   const selectedNode = useMemo(() => {
     if (!snapshot || !selectedNodeId) return null;
@@ -1088,26 +941,35 @@ export const App: React.FC = () => {
     return map;
   }, [snapshot, locale]);
 
-  const effectiveReworkState = useMemo(() => {
-    if (!snapshot) {
-      return {
-        states: new Map(),
-        reworkDetailsByNode: new Map(),
-        originNodeIds: new Set<string>(),
-      };
-    }
-    return computeEffectiveReworkDetails(snapshot.nodes, draftDecisions, effectiveDraftSignoffs);
-  }, [snapshot, draftDecisions, effectiveDraftSignoffs]);
+  const effective = useMemo(
+    () => computeEffectiveReworkDetails(snapshot?.nodes ?? [], draftDecisions, draftSignoffs),
+    [snapshot, draftDecisions, draftSignoffs],
+  );
 
-  const effectiveHumanStates = effectiveReworkState.states;
+  const shownNodes = useMemo(
+    () => getDemoNodes(snapshot?.nodes ?? [], snapshot?.mode.demo ?? false, locale),
+    [snapshot, locale],
+  );
+  const draftedNodes = useMemo(() => {
+    const changed = shownNodes.filter(({ id }) => effective.touched.has(id));
+    return new Map(
+      changed.map((node): [string, DraftedNode] => {
+        const unsaved = findUnsaved(node, drafts) ?? { answers: [] };
+        const { verdict = node.humanSignoff } = unsaved;
+        const humanState = effective.states.get(node.id) ?? node.humanState;
+        const reworkDetails = effective.reworkDetailsByNode.get(node.id);
+        const humanSignoff = verdict ?? undefined;
+        return [node.id, { ...node, humanState, humanSignoff, reworkDetails, unsaved }];
+      }),
+    );
+  }, [shownNodes, drafts, effective]);
 
-  const attentionNodes = useMemo(() => {
-    if (!snapshot) return [];
-    return snapshot.nodes.filter((n) => {
-      const st = effectiveHumanStates.get(n.id) ?? n.humanState;
-      return st === "needs_rework" || st === "needs_decision" || st === "ready_for_review";
-    });
-  }, [snapshot, effectiveHumanStates]);
+  const waitingItems = useMemo(() => (snapshot ? attentionOf(snapshot).now : []), [snapshot]);
+
+  const attentionNodes = useMemo(
+    () => listAttention(snapshot?.nodes ?? [], effective.states),
+    [snapshot, effective],
+  );
 
   const highlightedImpactNodeIds = useMemo(() => {
     const result = new Set<string>();
@@ -1130,226 +992,139 @@ export const App: React.FC = () => {
     return result;
   }, [snapshot, rawImpactNodeIds]);
 
-  const fetchFleet = useCallback(async () => {
+  const handleCloseNodeTerminal = async (nodeId: string, requestId?: string) => {
+    if (!canWrite) return;
     try {
-      const res = await fetch("/api/fleet");
-      if (!res.ok) return;
-      const data = (await res.json()) as { fleet?: FleetServerStatus[] };
-      if (Array.isArray(data.fleet)) {
-        setFleet(data.fleet);
-        if (!userPickedTabRef.current && data.fleet.length > 1) {
-          userPickedTabRef.current = true;
-          setViewMode("fleet");
-        }
-      }
-    } catch {
-      // Non-fatal best-effort polling
+      const { reaped = [] } = await change<{
+        reaped?: ReapedTerminalInfo[];
+        snapshot?: WorkbenchSnapshot;
+      }>("/api/terminals/gc", { nodeId, ...(requestId ? { requestId } : {}) });
+      const failed = reaped.find((r) => !r.ok);
+      if (failed) showToast("error", `${t.terminalCloseFailedToast}${failed.detail ?? ""}`);
+      else showToast("success", t.terminalManualClosedToast);
+    } catch (err: unknown) {
+      showToast("error", `${t.terminalCloseFailedToast}${reasonOf(err)}`);
     }
-  }, []);
+  };
 
-  useEffect(() => {
-    void fetchFleet();
-    const timer = window.setInterval(
-      () => {
-        void fetchFleet();
-      },
-      viewMode === "fleet" ? 5_000 : 15_000,
-    );
-    return () => window.clearInterval(timer);
-  }, [fetchFleet, viewMode]);
-
-  const handleCloseNodeTerminal = useCallback(
-    async (nodeId: string, requestId?: string) => {
-      if (!snapshot || snapshot.mode.demo || snapshot.mode.readonly) return;
-      try {
-        const res = await fetch(`${apiBase}/api/terminals/gc`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            nodeId,
-            ...(requestId ? { requestId } : {}),
-          }),
-        });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(body?.error ?? `HTTP ${res.status}`);
-        }
-        const data = (await res.json()) as {
-          reaped?: Array<{ ok: boolean; detail?: string }>;
-          snapshot?: WorkbenchSnapshot;
-        };
-        if (data.snapshot) {
-          setSnapshot(data.snapshot);
-        } else {
-          void fetchState(false);
-        }
-        void fetchFleet();
-        const failed = (data.reaped ?? []).find((r) => !r.ok);
-        if (failed) {
-          showToast("error", `${t.terminalCloseFailedToast}${failed.detail ?? ""}`);
-        } else {
-          showToast("success", t.terminalManualClosedToast);
-        }
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : t.unknownError;
-        showToast("error", `${t.terminalCloseFailedToast}${msg}`);
-      }
-    },
-    [
-      apiBase,
-      fetchFleet,
-      fetchState,
-      showToast,
-      snapshot,
-      t.terminalCloseFailedToast,
-      t.terminalManualClosedToast,
-      t.unknownError,
-    ],
-  );
-
-  const handleArchiveIteration = useCallback(async () => {
-    if (!snapshot || snapshot.mode.demo || snapshot.mode.readonly) return;
+  const handleArchiveIteration = async () => {
+    if (!canWrite) return;
     try {
-      const res = await fetch(`${apiBase}/api/iterations/archive`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ locale }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as {
+      const { iteration } = await change<{
         iteration: { label: string };
         snapshot?: WorkbenchSnapshot;
-      };
-      if (data.snapshot) {
-        setSnapshot(data.snapshot);
-      } else {
-        void fetchState(false);
-      }
-      void fetchFleet();
-      showToast("success", `${t.iterationArchivedToastPrefix}${data.iteration.label}`);
+      }>("/api/iterations/archive", { locale });
+      showToast("success", `${t.iterationArchivedToastPrefix}${iteration.label}`);
     } catch (err: unknown) {
-      showToast("error", err instanceof Error ? err.message : t.unknownError);
+      showToast("error", reasonOf(err));
     }
-  }, [
-    apiBase,
-    fetchFleet,
-    fetchState,
-    showToast,
-    snapshot,
-    t.iterationArchivedToastPrefix,
-    t.unknownError,
-  ]);
+  };
 
-  const handleFocusInOrca = useCallback(
-    async (targetWorkspaceId: string) => {
-      try {
-        const res = await fetch("/api/orca/activate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ workspaceId: targetWorkspaceId }),
-        });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(body?.error ?? `HTTP ${res.status}`);
-        }
-        const label =
-          fleet.find((w) => w.workspaceId === targetWorkspaceId)?.blueprintTitle ??
-          targetWorkspaceId;
-        showToast("success", `${t.orcaFocusedToast} ${label}`);
-      } catch (err: unknown) {
-        showToast("error", err instanceof Error ? err.message : t.unknownError);
-      }
-    },
-    [fleet, showToast, t.orcaFocusedToast, t.unknownError],
-  );
+  const handleFocusInOrca = async (workspaceId: string) => {
+    try {
+      await ask({ locale }, "/api/orca/activate", { workspaceId });
+      const label = fleet.find((w) => w.workspaceId === workspaceId)?.blueprintTitle ?? workspaceId;
+      showToast("success", `${t.orcaFocusedToast} ${label}`);
+    } catch (err: unknown) {
+      showToast("error", reasonOf(err));
+    }
+  };
 
-  const handleDetachWorkspace = useCallback(
-    async (targetWorkspaceId: string) => {
-      try {
-        const res = await fetch("/api/projects/detach", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ workspaceId: targetWorkspaceId }),
-        });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(body?.error ?? `HTTP ${res.status}`);
-        }
-        const data = (await res.json()) as {
-          detached: boolean;
-          workspaceId: string;
-          name?: string;
-          selfShutdown?: boolean;
-          redirectUrl?: string | null;
-        };
-        if (data.selfShutdown) {
-          if (data.redirectUrl) {
-            showToast("success", `${t.fleetDetachToastOk}${data.name || targetWorkspaceId}`);
-            window.location.href = `${data.redirectUrl}?lang=${locale}`;
-          } else {
-            showToast("success", t.fleetDetachSelfStoppedToast);
-            setFleet([]);
-          }
-          return;
-        }
-        if (activeWorkspaceId === targetWorkspaceId) {
-          setActiveWorkspaceId(null);
-        }
-        await fetchFleet();
-        showToast("success", `${t.fleetDetachToastOk}${data.name || targetWorkspaceId}`);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : t.unknownError;
-        showToast("error", `${t.fleetDetachToastErr}${msg}`);
-      }
-    },
-    [
-      activeWorkspaceId,
-      fetchFleet,
-      locale,
-      showToast,
-      t.fleetDetachSelfStoppedToast,
-      t.fleetDetachToastErr,
-      t.fleetDetachToastOk,
-      t.unknownError,
-    ],
-  );
+  const leave = useLeaveGuard(() => isDirty || hasAsideNotes || hasUnsavedText());
 
-  const handleSelectWorkspace = useCallback(
-    (targetWorkspaceId: string, nodeId?: string) => {
-      userPickedTabRef.current = true;
-      setFleetOpen(false);
-      setVerifyError(null);
-      setDraftDecisions({});
-      setDraftSignoffs({});
-      setClearedSignoffNodeIds(new Set());
-      setDraftGeneralNotes(null);
-      setRawImpactNodeIds([]);
-      if (nodeId) {
-        pendingSelectNodeIdRef.current = nodeId;
-      } else {
-        pendingSelectNodeIdRef.current = null;
-      }
-      if (targetWorkspaceId === activeWorkspaceId) {
-        if (nodeId) setSelectedNodeId(nodeId);
-        setViewMode("map");
+  const detachWorkspace = async (workspaceId: string) => {
+    try {
+      const { name, selfShutdown, redirectUrl } = await ask<{
+        name?: string;
+        selfShutdown?: boolean;
+        redirectUrl?: string | null;
+      }>({ locale }, "/api/projects/detach", { workspaceId });
+      const done = `${t.fleetDetachToastOk}${name || workspaceId}`;
+      if (selfShutdown) {
+        if (redirectUrl) {
+          leavingPageRef.current = true;
+          showToast("success", done);
+          window.location.href = `${redirectUrl}?lang=${locale}`;
+        } else {
+          showToast("success", t.fleetDetachSelfStoppedToast);
+          setFleet([]);
+        }
         return;
       }
-      setActiveWorkspaceId(targetWorkspaceId);
-      setViewMode("map");
-    },
-    [activeWorkspaceId],
-  );
+      if (activeWorkspaceId === workspaceId) {
+        discardDrafts();
+        setChosenId(null);
+      }
+      await readFleet();
+      showToast("success", done);
+    } catch (err: unknown) {
+      showToast("error", `${t.fleetDetachToastErr}${reasonOf(err)}`);
+    }
+  };
+
+  const handleDetachWorkspace = (targetWorkspaceId: string) => {
+    // Detaching the project on screen, or the one serving this page, loses what is typed.
+    if (targetWorkspaceId === activeWorkspaceId || targetWorkspaceId === ownId) {
+      leave.guard(() => void detachWorkspace(targetWorkspaceId));
+    } else {
+      void detachWorkspace(targetWorkspaceId);
+    }
+  };
+
+  // The one way to change project: from the list, the palette, or after attaching one.
+  const handleSelectWorkspace = (targetWorkspaceId: string, nodeId?: string) => {
+    // This address can belong to another project than when the page was opened.
+    const owner = fleet.find(({ isCurrent }) => isCurrent)?.workspaceId ?? ownId;
+    const isShown = targetWorkspaceId === activeWorkspaceId && owner === ownId;
+    const show = () => {
+      setFleetOpen(false);
+      setVerifyError(null);
+      setViewMode("home");
+      setOpened(nodeId ? { kind: "node" } : null);
+      pendingSelectNodeIdRef.current = nodeId ?? null;
+      if (isShown) {
+        if (nodeId) setSelectedNodeId(nodeId);
+        return;
+      }
+      discardDrafts();
+      setRawImpactNodeIds([]);
+      setChosenId(targetWorkspaceId);
+      if (owner !== ownId) {
+        nameOwnProject(owner ?? undefined);
+        feed.restart();
+      }
+    };
+    if (isShown) show();
+    else leave.guard(show);
+  };
+  // For callers that answer after a request, when this render's drafts are old.
+  const selectWorkspaceRef = useRef(handleSelectWorkspace);
+  selectWorkspaceRef.current = handleSelectWorkspace;
+
+  // Escape closes what lies on top. The other dialogs do that themselves.
+  const isCovered =
+    cmdPaletteOpen ||
+    newReqModalOpen ||
+    launchModalOpen ||
+    deliveryModalOpen ||
+    contextModalOpen ||
+    leave.asking;
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (copyFallbackText !== null) {
+        setCopyFallbackText(null);
+      } else if (pendingVerifyNode !== null) {
+        setPendingVerifyNode(null);
+      } else if (driftModalFile !== null) {
+        setDriftModalFile(null);
+      } else if (!isCovered) {
+        closePanel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [copyFallbackText, pendingVerifyNode, driftModalFile, isCovered, closePanel]);
 
   useEffect(() => {
     if (!fleetOpen) return;
@@ -1380,13 +1155,34 @@ export const App: React.FC = () => {
     }
   }, [notifyEnabled]);
 
+  /** Shows the details of a milestone: next to the graph, otherwise in the panel of the home page. */
+  const showNode = useCallback(
+    (nodeId: string) => {
+      setSelectedNodeId(nodeId);
+      setVerifyError(null);
+      if (viewMode === "map") return;
+      setViewMode("home");
+      setOpened({ kind: "node" });
+    },
+    [viewMode],
+  );
+
+  /** Opens where a task can be sent out again: its milestone, or the feedback as a whole. */
+  const handleSendAgain = (nodeId?: string) => {
+    if (nodeId === undefined) {
+      offerHandOver("info", t.dispatchNobody);
+      return;
+    }
+    showNode(nodeId);
+    setOpened({ kind: "node", isSending: true });
+  };
+
   const handleJumpToNextAttention = useCallback(() => {
     if (attentionNodes.length === 0) return;
     const currentIdx = attentionNodes.findIndex((n) => n.id === selectedNodeId);
     const nextIdx = (currentIdx + 1) % attentionNodes.length;
-    setSelectedNodeId(attentionNodes[nextIdx]!.id);
-    setVerifyError(null);
-  }, [attentionNodes, selectedNodeId]);
+    showNode(attentionNodes[nextIdx]!.id);
+  }, [attentionNodes, selectedNodeId, showNode]);
 
   // Global keyboard shortcuts: Cmd/Ctrl+K palette, 1/2/3 views, [/] node cycle
   useEffect(() => {
@@ -1407,44 +1203,35 @@ export const App: React.FC = () => {
         return;
       }
       if (e.key === "1") {
-        userPickedTabRef.current = true;
         setViewMode("fleet");
       } else if (e.key === "2") {
-        userPickedTabRef.current = true;
         setViewMode("map");
       } else if (e.key === "3") {
-        userPickedTabRef.current = true;
-        setViewMode("focus");
+        setViewMode("home");
       } else if (e.key === "]" && snapshot && snapshot.nodes.length > 0) {
         const idx = snapshot.nodes.findIndex((n) => n.id === selectedNodeId);
-        const next = snapshot.nodes[(idx + 1) % snapshot.nodes.length]!;
-        setSelectedNodeId(next.id);
-        setVerifyError(null);
+        showNode(snapshot.nodes[(idx + 1) % snapshot.nodes.length]!.id);
       } else if (e.key === "[" && snapshot && snapshot.nodes.length > 0) {
         const idx = snapshot.nodes.findIndex((n) => n.id === selectedNodeId);
         const prevIdx = (idx - 1 + snapshot.nodes.length) % snapshot.nodes.length;
-        setSelectedNodeId(snapshot.nodes[prevIdx]!.id);
-        setVerifyError(null);
+        showNode(snapshot.nodes[prevIdx]!.id);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [cmdPaletteOpen, snapshot, selectedNodeId]);
+  }, [cmdPaletteOpen, snapshot, selectedNodeId, showNode]);
 
   const titleForTab = snapshot
-    ? getDemoBlueprintTitle(snapshot.blueprint.title, snapshot.mode.demo, locale)
+    ? getDemoBlueprintText(snapshot.blueprint.title, snapshot.mode.demo, locale)
     : "";
 
-  const totalFleetAttention = useMemo(() => {
-    if (fleet.length <= 1) return attentionNodes.length;
-    return fleet.reduce((sum, item) => sum + item.attentionCount, 0);
-  }, [fleet, attentionNodes.length]);
+  const waitingInAll = fleet.length > 1 ? fleetWaiting : waitingItems.length;
 
   // Dynamic browser tab badge & opt-in background alert
   useEffect(() => {
     if (!snapshot) return;
-    const count = totalFleetAttention;
-    const label = fleet.length > 1 ? "PlanLens Fleet" : `${titleForTab} — planlens`;
+    const count = waitingInAll;
+    const label = fleet.length > 1 ? "PlanLens" : `${titleForTab} — PlanLens`;
     document.title = count > 0 ? `[${count}] ${label}` : label;
     if (
       notifyEnabled &&
@@ -1465,7 +1252,7 @@ export const App: React.FC = () => {
     prevAttentionRef.current = count;
   }, [
     snapshot,
-    totalFleetAttention,
+    waitingInAll,
     fleet.length,
     titleForTab,
     notifyEnabled,
@@ -1473,7 +1260,7 @@ export const App: React.FC = () => {
     t.pageTitle,
   ]);
 
-  if (loading) {
+  if (!snapshot && !trouble) {
     return (
       <div
         className="flex h-screen flex-col bg-[var(--pl-canvas)] text-[var(--pl-text-primary)]"
@@ -1496,46 +1283,20 @@ export const App: React.FC = () => {
             <div className="skeleton-block h-8 w-28 rounded-lg" />
           </div>
         </div>
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 p-4 lg:grid-cols-12">
-          <div className="studio-card flex flex-col gap-4 rounded-2xl p-4 lg:col-span-6">
-            <div className="flex items-center justify-between">
-              <div className="skeleton-block h-5 w-32 rounded-md" />
-              <div className="skeleton-block h-5 w-16 rounded-full" />
-            </div>
-            <div className="flex flex-1 flex-col items-center justify-center gap-6 rounded-xl bg-[var(--pl-surface-inset)] p-6">
-              <div className="skeleton-block h-28 w-60 rounded-xl" />
-              <div className="flex gap-6">
-                <div className="skeleton-block h-28 w-52 rounded-xl" />
-                <div className="skeleton-block hidden h-28 w-52 rounded-xl sm:block" />
-              </div>
-            </div>
-          </div>
-          <div className="flex flex-col gap-3 lg:col-span-6">
-            <div className="studio-card rounded-2xl p-6">
-              <div className="flex items-center justify-between">
-                <div className="skeleton-block h-6 w-48 rounded-md" />
-                <div className="skeleton-block h-6 w-20 rounded-full" />
-              </div>
-              <div className="mt-4 space-y-2">
-                <div className="skeleton-block h-4 w-full rounded" />
-                <div className="skeleton-block h-4 w-4/5 rounded" />
-              </div>
-              <div className="mt-5 flex gap-2 border-t border-[var(--pl-border-subtle)] pt-4">
-                <div className="skeleton-block h-9 w-28 rounded-lg" />
-                <div className="skeleton-block h-9 w-28 rounded-lg" />
-              </div>
-            </div>
-            <div className="studio-card rounded-2xl p-5">
-              <div className="skeleton-block h-4 w-36 rounded" />
-              <div className="mt-3 skeleton-block h-24 w-full rounded-lg" />
-            </div>
+        <div className="mx-auto w-full max-w-[1100px] space-y-10 px-4 pt-7 sm:px-6">
+          <div className="skeleton-block h-8 w-72 max-w-full rounded-lg" />
+          <div className="skeleton-block h-40 rounded-2xl" />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="skeleton-block h-32 rounded-2xl" />
+            <div className="skeleton-block hidden h-32 rounded-2xl sm:block" />
+            <div className="skeleton-block hidden h-32 rounded-2xl lg:block" />
           </div>
         </div>
       </div>
     );
   }
 
-  if (loadError || !snapshot) {
+  if (!snapshot) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[var(--pl-canvas)] px-4">
         <div className="motion-modal w-full max-w-md rounded-2xl border border-[var(--pl-badge-danger-border)] bg-[var(--pl-surface-elevated)] p-6 shadow-[var(--pl-shadow-modal)]">
@@ -1547,71 +1308,176 @@ export const App: React.FC = () => {
               {t.unableToLoadTitle}
             </span>
           </div>
-          <p className="body-6 mt-3 text-[var(--pl-text-secondary)]">
-            {loadError ?? t.noStateReturned}
+          <p className="body-6 mt-3 text-[var(--pl-text-secondary)]">{trouble?.error.message}</p>
+          <p className="body-6 mt-1 text-[var(--pl-text-muted)]">
+            {trouble && hintFor(t, trouble)}
           </p>
-          <button
-            type="button"
-            onClick={() => void fetchState(true)}
-            className="motion-surface button-sm mt-5 inline-flex items-center gap-2 rounded-lg border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-3 py-2 text-[var(--pl-cta-text)] hover:bg-[var(--pl-cta-hover)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] focus-visible:ring-offset-2"
-          >
-            <RefreshIcon className="h-3.5 w-3.5" />
-            {t.retry}
-          </button>
+          <div className="mt-5 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={feed.restart}
+              className="motion-surface button-sm inline-flex items-center gap-2 rounded-lg border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-3 py-2 text-[var(--pl-cta-text)] hover:bg-[var(--pl-cta-hover)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] focus-visible:ring-offset-2"
+            >
+              <RefreshIcon className="h-3.5 w-3.5" />
+              {t.retry}
+            </button>
+            {apiBase !== "" && (
+              <button
+                type="button"
+                onClick={() => setChosenId(null)}
+                className="motion-surface button-sm rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] px-3 py-2 text-[var(--pl-text-primary)] hover:border-[var(--pl-border-strong)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+              >
+                {t.loadBack}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );
   }
 
-  const showBaseRefWarning = snapshot.git.baseRefIsLiteralHead || Boolean(snapshot.git.warning);
-  const localizedBlueprintTitle = getDemoBlueprintTitle(
+  // Without milestones nobody needs a base, and without git there is none.
+  const { isGitRepo, baseRefIsLiteralHead, baseRef, warning: gitWarning } = snapshot.git;
+  const baseWarning = baseRefIsLiteralHead
+    ? isGitRepo && snapshot.nodes.length > 0 && t.baseRefLiteralWarning
+    : gitWarning && fill(t.baseRefBadWarning, { ref: baseRef });
+  const { goal } = snapshot.blueprint;
+  const localizedGoal = goal && getDemoBlueprintText(goal, snapshot.mode.demo, locale);
+  const { otherWork = [] } = snapshot;
+  const notePlanRequested = (outcome: DispatchOutcome): void => {
+    const { kind, text } = describeDispatch(t, outcome);
+    showToast(kind, text);
+    void read();
+  };
+  const localizedBlueprintTitle = getDemoBlueprintText(
     snapshot.blueprint.title,
     snapshot.mode.demo,
     locale,
   );
-  const otherFleetAttention = fleet
-    .filter((item) => !item.isCurrent)
-    .reduce((sum, item) => sum + item.attentionCount, 0);
-  const sseLabel =
-    sseStatus === "live"
-      ? t.sseLive
-      : sseStatus === "connecting"
-        ? t.sseConnecting
-        : t.sseReconnecting;
+  const connection = trouble?.error.message ?? (feed.isLive ? t.sseLive : t.sseConnecting);
 
   const statusTooltip = [
-    snapshot.git.isGitRepo
-      ? `${snapshot.git.branch || t.detachedHead} (base: ${snapshot.git.baseRef.slice(0, 7)})`
-      : "",
-    `${t.sseStreamTitlePrefix}: ${sseLabel}`,
-    terminalWaiterCount > 0
-      ? `${t.terminalWaitingPrefix}${terminalWaiterCount}${t.terminalWaitingSuffix}`
+    snapshot.git.isGitRepo ? snapshot.git.branch || t.detachedHead : "",
+    `${t.sseStreamTitlePrefix}: ${connection}`,
+    feed.waiting > 0
+      ? `${t.terminalWaitingPrefix}${feed.waiting}${t.terminalWaitingSuffix}`
       : t.terminalReady,
   ]
     .filter(Boolean)
     .join(" · ");
+
+  const copyLabel = hasChanges ? t.copySaveFirst : t.copyToAgentBtn;
+  const hasNothingToSend = !snapshot.mode.readonly && !hasChanges && feed.waiting === 0;
+  // Without milestones there is nothing to draw a graph of.
+  const view = viewMode === "map" && snapshot.nodes.length === 0 ? "home" : viewMode;
+  const tabs = [
+    {
+      id: "fleet" as const,
+      label: t.viewTabFleet,
+      badge: fleet.length > 1 ? fleet.reduce((sum, item) => sum + item.attentionCount, 0) : 0,
+      isBroken: fleet.some((project) => countBroken(project) > 0),
+    },
+    ...(snapshot.nodes.length > 0
+      ? [{ id: "map" as const, label: t.viewTabMap, badge: 0, isBroken: false }]
+      : []),
+    {
+      id: "home" as const,
+      label: t.viewTabHome,
+      badge: waitingItems.length,
+      isBroken: waitingItems.some(isBrokenNow),
+    },
+  ];
 
   const canMutateScope =
     !snapshot.mode.demo &&
     !snapshot.mode.readonly &&
     snapshot.blueprint.source === "blueprint-json";
 
+  const drawInspector = (attached?: React.ReactNode) => (
+    <NodeInspector
+      node={selectedNode}
+      draft={selectedNode ? draftedNodes.get(selectedNode.id) : undefined}
+      hasBegun={selectedNode !== null && hasBegun(selectedNode, snapshot.git)}
+      priorReviewDecisions={snapshot.review?.decisions ?? []}
+      draftDecisions={draftDecisions}
+      onUpdateDecision={handleUpdateDecision}
+      onUpdateSignoff={handleUpdateSignoff}
+      onHoverImpactNodeIds={setRawImpactNodeIds}
+      allNodeTitlesById={allNodeTitlesById}
+      work={otherWork.filter(({ nodeIds }) => nodeIds.includes(selectedNode?.id ?? ""))}
+      nodes={shownNodes}
+      edges={snapshot.edges}
+      blueprintGoal={localizedGoal}
+      onSelectNode={(nodeId) => {
+        setSelectedNodeId(nodeId);
+        setVerifyError(null);
+        setOpened((panel) => (panel?.kind === "node" ? { kind: "node" } : panel));
+      }}
+      startsSending={opened?.kind === "node" && opened.isSending === true}
+      mode={snapshot.mode}
+      onRequestVerify={handleRequestVerify}
+      verifyingNodeId={verifyingNodeId}
+      verifyError={verifyError}
+      liveVerifyOutput={selectedNode ? verifyStreamByNode[selectedNode.id] : undefined}
+      generalNotes={displayedGeneralNotes}
+      onChangeGeneralNotes={handleChangeGeneralNotes}
+      onChooseVerdict={(action) => selectedNode && handleChooseVerdict(selectedNode.id, action)}
+      attached={attached}
+      dispatchExtra={dispatchExtras[selectedNode?.id ?? ""] ?? ""}
+      onChangeDispatchExtra={(nodeId, text) => {
+        draftNamesRef.current.set(`x:${nodeId}`, allNodeTitlesById[nodeId] ?? nodeId);
+        setDispatchExtras((prev) => ({ ...prev, [nodeId]: text }));
+      }}
+      onSaveNodeDrafts={handleSaveNodeDrafts}
+      onNextAttention={attentionNodes.length > 1 ? handleJumpToNextAttention : undefined}
+      onCopyPrompt={() => void handleCopyFeedback()}
+      copyLabel={copyLabel}
+      onDispatched={(outcome) => {
+        const { kind, text } = describeDispatch(t, outcome);
+        showToast(kind, text);
+        refresh();
+      }}
+      onFocusOrca={activeWorkspaceId ? () => void handleFocusInOrca(activeWorkspaceId) : undefined}
+      onCloseTerminal={
+        !snapshot.mode.demo && !snapshot.mode.readonly ? handleCloseNodeTerminal : undefined
+      }
+      onOpenDelivery={() => setDeliveryModalOpen(true)}
+      isAllDone={
+        snapshot.nodes.some(
+          ({ humanState, iterationId }) => humanState !== "existing" && !iterationId,
+        ) &&
+        // Saved as that, and not about to be sent back.
+        snapshot.nodes.every(({ id, humanState }) =>
+          [humanState, effective.states.get(id) ?? humanState].every(isFinished),
+        )
+      }
+      apiBase={apiBase}
+      examples={examples}
+      exampleChoice={exampleChoices[selectedNode?.id ?? ""]}
+      onTickExample={handleTickExample}
+      onExamplesChanged={handleExamplesChanged}
+      onToast={showToast}
+      locale={locale}
+      isDemo={snapshot.mode.demo}
+    />
+  );
+
   return (
     <div className="flex h-screen flex-col bg-[var(--pl-canvas)] text-[var(--pl-text-primary)]">
-      {/* Precision Translucent Studio Header */}
-      <header className="shrink-0 border-b border-[var(--pl-border)] bg-[var(--pl-header-bg)] backdrop-blur-md">
+      {/* Precision Translucent Studio Header; what hangs from it lies over the page below. */}
+      <header className="relative z-40 shrink-0 border-b border-[var(--pl-border)] bg-[var(--pl-header-bg)] backdrop-blur-md">
         <div className="flex h-14 flex-nowrap items-center justify-between gap-2 px-3 sm:gap-3 sm:px-4">
           {/* 1. Brand + Project / Fleet Switcher */}
           <div ref={fleetContainerRef} className="relative flex min-w-0 flex-1 items-center gap-2">
             <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--pl-border-strong)] bg-[var(--pl-surface-elevated)] text-[var(--pl-text-primary)] shadow-[var(--pl-shadow-card)]">
-              <PlanLensLogoIcon className="h-4 w-4 text-[var(--pl-accent)]" />
+              <PlanLensLogoIcon className="h-5 w-5 text-[var(--pl-text-primary)]" />
             </span>
             <button
               type="button"
               onClick={() => {
                 const next = !fleetOpen;
                 setFleetOpen(next);
-                if (next) void fetchFleet();
+                if (next) void readFleet();
               }}
               aria-expanded={fleetOpen}
               className="motion-surface inline-flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--pl-surface-hover)] active:scale-[0.99] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
@@ -1620,11 +1486,6 @@ export const App: React.FC = () => {
               <span className="title-4 truncate font-semibold text-[var(--pl-text-primary)]">
                 {localizedBlueprintTitle}
               </span>
-              {otherFleetAttention > 0 && (
-                <span className="caption-3 shrink-0 rounded-full bg-[var(--pl-badge-danger-dot)] px-1.5 py-0 text-[#FFFFFF] tabular-nums">
-                  {otherFleetAttention}
-                </span>
-              )}
               <ChevronDownIcon
                 className={`motion-surface h-3.5 w-3.5 shrink-0 text-[var(--pl-text-faint)] ${
                   fleetOpen ? "rotate-180" : ""
@@ -1644,10 +1505,10 @@ export const App: React.FC = () => {
                 {t.demoBadge}
               </span>
             )}
-            {showBaseRefWarning && (
+            {baseWarning && (
               <span
                 className="shrink-0 rounded-full border border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] p-1 text-[var(--pl-badge-warn-text)]"
-                title={snapshot.git.warning ?? t.baseRefLiteralWarning}
+                title={baseWarning}
               >
                 <AlertTriangleIcon className="h-3.5 w-3.5" />
               </span>
@@ -1674,8 +1535,10 @@ export const App: React.FC = () => {
                 </div>
                 <div className="workbench-scroll max-h-72 divide-y divide-[var(--pl-border-subtle)] overflow-y-auto p-1">
                   {(() => {
-                    const urgent = fleet.filter((i) => i.isCurrent || i.attentionCount > 0);
-                    const quiet = fleet.filter((i) => !i.isCurrent && i.attentionCount === 0);
+                    const isUrgent = (i: FleetServerStatus) =>
+                      i.isCurrent || i.attentionCount > 0 || i.problem !== undefined;
+                    const urgent = fleet.filter(isUrgent);
+                    const quiet = fleet.filter((i) => !isUrgent(i));
                     return (
                       <>
                         {urgent.map((item) => {
@@ -1693,7 +1556,7 @@ export const App: React.FC = () => {
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <span className="caption-3 truncate text-[var(--pl-text-primary)]">
-                                  {item.blueprintTitle || item.name}
+                                  {nameOf(item)}
                                 </span>
                                 <div className="flex shrink-0 items-center gap-1">
                                   {isViewed && (
@@ -1701,16 +1564,24 @@ export const App: React.FC = () => {
                                       {t.fleetCurrentBadge}
                                     </span>
                                   )}
+                                  {item.problem && (
+                                    <span
+                                      className={`caption-3 rounded-full border px-1.5 py-0 ${DANGER_BADGE}`}
+                                    >
+                                      {labelOfProblem(t, item.problem)}
+                                    </span>
+                                  )}
                                   {item.attentionCount > 0 && (
-                                    <span className="caption-3 rounded-full border border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] px-1.5 py-0 text-[var(--pl-badge-danger-text)] tabular-nums">
+                                    <span
+                                      className={`caption-3 rounded-full border px-1.5 py-0 tabular-nums ${countBroken(item) > 0 ? DANGER_BADGE : WARN_BADGE}`}
+                                    >
                                       {item.attentionCount} {t.fleetNeedsAttentionSuffix}
                                     </span>
                                   )}
                                 </div>
                               </div>
-                              <div className="caption-5 mt-0.5 flex items-center justify-between gap-2 font-mono text-[var(--pl-text-faint)]">
-                                <span className="truncate">{item.branch || `:${item.port}`}</span>
-                                <span className="shrink-0 tabular-nums">:{item.port}</span>
+                              <div className="caption-5 mt-0.5 truncate font-mono text-[var(--pl-text-faint)]">
+                                {placeOf(item)}
                               </div>
                             </button>
                           );
@@ -1727,11 +1598,9 @@ export const App: React.FC = () => {
                             onClick={() => handleSelectWorkspace(item.workspaceId)}
                             className="motion-surface flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[var(--pl-text-secondary)] hover:bg-[var(--pl-surface)] hover:text-[var(--pl-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
                           >
-                            <span className="caption-4 truncate">
-                              {item.blueprintTitle || item.name}
-                            </span>
-                            <span className="caption-5 shrink-0 font-mono text-[var(--pl-text-faint)] tabular-nums">
-                              :{item.port}
+                            <span className="caption-4 truncate">{nameOf(item)}</span>
+                            <span className="caption-5 shrink-0 font-mono text-[var(--pl-text-faint)]">
+                              {placeOf(item)}
                             </span>
                           </button>
                         ))}
@@ -1748,28 +1617,15 @@ export const App: React.FC = () => {
             role="tablist"
             className="hidden shrink-0 items-center rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] p-1 md:inline-flex"
           >
-            {(
-              [
-                {
-                  id: "fleet",
-                  label: t.viewTabFleet,
-                  badge: totalFleetAttention,
-                },
-                { id: "map", label: t.viewTabMap, badge: 0 },
-                { id: "focus", label: t.viewTabFocus, badge: 0 },
-              ] as const
-            ).map((tab) => {
-              const active = viewMode === tab.id;
+            {tabs.map((tab) => {
+              const active = view === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  onClick={() => {
-                    userPickedTabRef.current = true;
-                    setViewMode(tab.id);
-                  }}
+                  onClick={() => setViewMode(tab.id)}
                   className={`motion-surface caption-4 inline-flex items-center gap-1.5 rounded-lg px-3 py-1 whitespace-nowrap active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
                     active
                       ? "bg-[var(--pl-surface-hover)] font-semibold text-[var(--pl-text-primary)] shadow-[var(--pl-shadow-card)]"
@@ -1777,11 +1633,7 @@ export const App: React.FC = () => {
                   }`}
                 >
                   <span>{tab.label}</span>
-                  {tab.badge > 0 && (
-                    <span className="caption-3 rounded-full bg-[var(--pl-badge-danger-dot)] px-1.5 py-0 text-[#FFFFFF] tabular-nums">
-                      {tab.badge}
-                    </span>
-                  )}
+                  <CountBadge n={tab.badge} isBroken={tab.isBroken} />
                 </button>
               );
             })}
@@ -1808,15 +1660,14 @@ export const App: React.FC = () => {
             >
               <span
                 className={`inline-block h-2 w-2 rounded-full ${
-                  terminalWaiterCount > 0 ? "animate-pulse" : ""
+                  feed.waiting > 0 && !trouble ? "animate-pulse" : ""
                 }`}
                 style={{
-                  backgroundColor:
-                    sseStatus === "reconnecting"
-                      ? "var(--pl-badge-warn-dot)"
-                      : terminalWaiterCount > 0 || sseStatus === "live"
-                        ? "var(--pl-badge-success-dot)"
-                        : "var(--pl-badge-neutral-dot)",
+                  backgroundColor: trouble
+                    ? "var(--pl-badge-danger-dot)"
+                    : feed.isLive
+                      ? "var(--pl-badge-success-dot)"
+                      : "var(--pl-badge-neutral-dot)",
                 }}
               />
             </span>
@@ -1869,21 +1720,28 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  void fetchFleet();
+                  void readFleet();
                   setNewReqModalOpen(true);
                 }}
+                aria-label={t.newRequestBtn}
                 className="motion-surface button-xsm inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-2 text-[var(--pl-text-primary)] hover:border-[var(--pl-border-strong)] hover:bg-[var(--pl-surface-hover)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] sm:px-3"
               >
                 <PlusIcon className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden sm:inline">{t.newRequestBtn.replace(/^\+\s*/, "")}</span>
+                <span className="hidden sm:inline">{t.newRequestBtn}</span>
               </button>
             )}
 
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || hasNothingToSend}
+              title={hasNothingToSend ? t.nothingToSave : undefined}
               onClick={() => void handleConfirmAndSend()}
-              className="motion-surface button-xsm inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-3 py-2 text-[var(--pl-cta-text)] shadow-[var(--pl-shadow-card)] hover:bg-[var(--pl-cta-hover)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+              className={`motion-surface button-xsm inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-2 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 ${
+                // It only stands out while something waits to be sent.
+                isDirty || feed.waiting > 0
+                  ? "border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] text-[var(--pl-cta-text)] shadow-[var(--pl-shadow-card)] hover:bg-[var(--pl-cta-hover)]"
+                  : "border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] text-[var(--pl-text-primary)] hover:border-[var(--pl-border-strong)] hover:bg-[var(--pl-surface-hover)]"
+              }`}
             >
               {isDirty && !snapshot.mode.readonly && (
                 <span
@@ -1900,8 +1758,8 @@ export const App: React.FC = () => {
                 {saving
                   ? t.sendingToTerminal
                   : snapshot.mode.readonly
-                    ? t.copyAgentPromptCta
-                    : terminalWaiterCount > 0
+                    ? t.copyToAgentBtn
+                    : feed.waiting > 0
                       ? t.confirmSendToTerminalCta
                       : t.saveFeedbackShortCta}
               </span>
@@ -1915,28 +1773,15 @@ export const App: React.FC = () => {
             role="tablist"
             className="inline-flex w-full max-w-sm items-center rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] p-0.5"
           >
-            {(
-              [
-                {
-                  id: "fleet",
-                  label: t.viewTabFleet,
-                  badge: totalFleetAttention,
-                },
-                { id: "map", label: t.viewTabMap, badge: 0 },
-                { id: "focus", label: t.viewTabFocus, badge: 0 },
-              ] as const
-            ).map((tab) => {
-              const active = viewMode === tab.id;
+            {tabs.map((tab) => {
+              const active = view === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  onClick={() => {
-                    userPickedTabRef.current = true;
-                    setViewMode(tab.id);
-                  }}
+                  onClick={() => setViewMode(tab.id)}
                   className={`motion-surface caption-4 inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 whitespace-nowrap ${
                     active
                       ? "bg-[var(--pl-surface-elevated)] font-semibold text-[var(--pl-text-primary)] shadow-[var(--pl-shadow-card)]"
@@ -1944,71 +1789,124 @@ export const App: React.FC = () => {
                   }`}
                 >
                   <span>{tab.label}</span>
-                  {tab.badge > 0 && (
-                    <span className="caption-3 rounded-full bg-[var(--pl-badge-danger-dot)] px-1.5 py-0 text-[#FFFFFF] tabular-nums">
-                      {tab.badge}
-                    </span>
-                  )}
+                  <CountBadge n={tab.badge} isBroken={tab.isBroken} />
                 </button>
               );
             })}
           </div>
         </div>
 
-        {/* Toast banner */}
-        {saveToast && (
+        {trouble && (view !== "fleet" || isAboutAddress(trouble)) && (
+          <StaleNotice trouble={trouble} locale={locale} />
+        )}
+
+        {saveProblem && (
           <div
-            role="status"
-            className={`motion-toast flex items-center justify-between gap-2 border-t px-4 py-2 ${
-              saveToast.kind === "success"
-                ? "border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] text-[var(--pl-badge-success-text)]"
-                : "border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] text-[var(--pl-badge-danger-text)]"
-            }`}
+            role="alert"
+            className="flex items-start justify-between gap-2 border-t border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] px-4 py-2 text-[var(--pl-badge-danger-text)]"
           >
-            <div className="caption-4 flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5">
-                {saveToast.kind === "success" ? (
-                  <CheckIcon className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <AlertTriangleIcon className="h-3.5 w-3.5 shrink-0" />
-                )}
-                {saveToast.text}
-              </span>
-              {saveToast.showCopyAction && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopyPromptOnly()}
-                  className="motion-surface caption-3 inline-flex items-center gap-1 rounded-full border border-[var(--pl-badge-success-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-0.5 text-[var(--pl-badge-success-text)] hover:border-[var(--pl-badge-success-dot)] active:scale-[0.98]"
-                >
-                  <CopyIcon className="h-3 w-3" />
-                  {t.copyToAgentBtn}
-                </button>
-              )}
-              {saveToast.showDispatchAction && !snapshot.mode.demo && !snapshot.mode.readonly && (
-                <button
-                  type="button"
-                  onClick={() => void handleQuickDispatchFeedback()}
-                  className="motion-surface caption-3 inline-flex items-center gap-1 rounded-full border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-2.5 py-0.5 text-[var(--pl-cta-text)] hover:bg-[var(--pl-cta-hover)] active:scale-[0.98]"
-                >
-                  {t.dispatchFeedbackBtn}
-                </button>
-              )}
+            <div className="caption-4 min-w-0 space-y-1 break-words">
+              <p>{saveProblem.title}</p>
+              {saveProblem.lines.map((line) => (
+                <p key={line}>{line}</p>
+              ))}
             </div>
             <button
               type="button"
               aria-label={t.dismissNotification}
-              onClick={() => setSaveToast(null)}
+              onClick={() => setSaveProblem(null)}
               className="motion-surface rounded-lg p-1 hover:bg-[var(--pl-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
             >
               <XIcon className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
+
+        {homeless.length > 0 && (
+          <section
+            aria-label={t.homelessTitle}
+            className="max-h-40 space-y-1 overflow-y-auto border-t border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] px-4 py-2 text-[var(--pl-badge-warn-text)]"
+          >
+            <p className="caption-4 font-semibold">{t.homelessTitle}</p>
+            <ul className="space-y-1">
+              {homeless.map(({ key, name, text }) => (
+                <li key={key} className="caption-4 flex items-center justify-between gap-2">
+                  <span className="min-w-0 whitespace-pre-line break-words">
+                    {name}: {text}
+                  </span>
+                  <span className="flex shrink-0 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void copyTextToClipboard(text)}
+                      className="motion-surface rounded-lg border border-[var(--pl-badge-warn-border)] px-2 py-0.5 hover:bg-[var(--pl-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                    >
+                      {t.homelessCopyBtn}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => dropDraft(key)}
+                      className="motion-surface rounded-lg border border-[var(--pl-badge-warn-border)] px-2 py-0.5 hover:bg-[var(--pl-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                    >
+                      {t.homelessDropBtn}
+                    </button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
       </header>
 
-      {/* Main Two-Pane Workbench */}
-      <main className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-auto p-4 lg:grid-cols-12 lg:overflow-hidden">
-        {viewMode === "fleet" ? (
+      <main
+        className={
+          view === "home"
+            ? "relative min-h-0 flex-1 overflow-hidden"
+            : "grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-auto p-4 lg:grid-cols-12 lg:overflow-hidden"
+        }
+      >
+        {view === "home" ? (
+          <HomeView
+            key={apiBase}
+            snapshot={snapshot}
+            nodes={shownNodes}
+            examples={examples}
+            drafted={draftedNodes}
+            answers={draftDecisions}
+            exampleChoices={exampleChoices}
+            apiBase={apiBase}
+            locale={locale}
+            opened={opened}
+            onOpen={setOpened}
+            onClose={closePanel}
+            onOpenNode={showNode}
+            inspector={
+              selectedNode && {
+                nodeId: selectedNode.id,
+                title: allNodeTitlesById[selectedNode.id] ?? selectedNode.title,
+                draw: drawInspector,
+              }
+            }
+            onJudge={(nodeId, action) => {
+              handleChooseVerdict(nodeId, action);
+              showNode(nodeId);
+            }}
+            onDecide={handleDecide}
+            onRequestVerify={handleRequestVerify}
+            verifyingNodeId={verifyingNodeId}
+            onPutAway={handlePutAway}
+            onSendAgain={handleSendAgain}
+            staleSince={trouble?.since}
+            checking={feed.checking}
+            progress={rerun.progress}
+            onRerun={() => void rerun.start(snapshot.nodes, examples)}
+            onRebase={handleRebaseScope}
+            onOpenContext={() => setContextModalOpen(true)}
+            onOpenDelivery={() => setDeliveryModalOpen(true)}
+            onPlanRequested={notePlanRequested}
+            onChanged={refresh}
+            onToast={showToast}
+          />
+        ) : view === "fleet" ? (
           <div className="min-h-[420px] lg:col-span-12 lg:min-h-0">
             <FleetOverview
               fleet={fleet}
@@ -2016,14 +1914,6 @@ export const App: React.FC = () => {
               notifyEnabled={notifyEnabled}
               onToggleNotify={() => void handleToggleNotify()}
               onSelectWorkspace={handleSelectWorkspace}
-              onOpenNewRequest={
-                !snapshot.mode.demo && !snapshot.mode.readonly
-                  ? () => {
-                      void fetchFleet();
-                      setNewReqModalOpen(true);
-                    }
-                  : undefined
-              }
               onOpenLaunchProject={
                 !snapshot.mode.demo && !snapshot.mode.readonly
                   ? () => setLaunchModalOpen(true)
@@ -2040,9 +1930,11 @@ export const App: React.FC = () => {
               locale={locale}
             />
           </div>
-        ) : viewMode === "map" ? (
+        ) : (
           <>
-            <div className="min-h-[420px] lg:col-span-6 lg:min-h-0">
+            <div
+              className={`min-h-[420px] lg:min-h-0 ${selectedNode ? "lg:col-span-6" : "lg:col-span-12"}`}
+            >
               <BlueprintGraph
                 nodes={snapshot.nodes}
                 edges={snapshot.edges}
@@ -2053,188 +1945,120 @@ export const App: React.FC = () => {
                 }}
                 highlightedImpactNodeIds={highlightedImpactNodeIds}
                 draftDecisions={draftDecisions}
-                draftSignoffs={effectiveDraftSignoffs}
+                draftSignoffs={draftSignoffs}
                 scopeDriftFiles={snapshot.scopeDriftFiles}
                 onOpenScopeDrift={() => {
                   const first = snapshot.scopeDriftFiles[0]?.path;
                   if (first) setDriftModalFile(first);
                 }}
-                attentionCount={attentionNodes.length}
-                goal={snapshot.blueprint.goal}
+                attentionCount={waitingItems.length}
+                goal={localizedGoal}
                 requests={snapshot.requests}
-                blueprintSource={snapshot.blueprint.source}
-                blueprintSourcePath={snapshot.blueprint.sourcePath}
-                apiBase={apiBase}
                 readonlyMode={snapshot.mode.readonly}
-                onSynthesizeTriggered={(label) => {
-                  showToast("success", `${t.roughPreviewToastOk} ${label}`);
-                  void fetchState(false);
-                }}
                 onOpenContext={() => setContextModalOpen(true)}
-                contextHealth={contextHealth}
+                findingCount={contextHealth?.issues.length}
                 onOpenDelivery={() => setDeliveryModalOpen(true)}
-                onOpenNewRequest={
-                  !snapshot.mode.demo && !snapshot.mode.readonly
-                    ? () => {
-                        void fetchFleet();
-                        setNewReqModalOpen(true);
-                      }
-                    : undefined
-                }
                 iterations={snapshot.blueprint.iterations}
                 onArchiveIteration={
                   !snapshot.mode.demo && !snapshot.mode.readonly
                     ? handleArchiveIteration
                     : undefined
                 }
+                work={otherWork}
+                notes={
+                  <MapNotes
+                    work={otherWork}
+                    gap={snapshot.mapGap}
+                    nodes={shownNodes}
+                    locale={locale}
+                    offer={
+                      canWrite && (
+                        <PlanOffer
+                          apiBase={apiBase}
+                          locale={locale}
+                          isPlanning={snapshot.live?.isPlanning === true}
+                          isAgain
+                          isBehind
+                          onSent={notePlanRequested}
+                        />
+                      )
+                    }
+                  />
+                }
                 locale={locale}
                 isDemo={snapshot.mode.demo}
               />
             </div>
 
-            <div className="min-h-[420px] lg:col-span-6 lg:min-h-0">
-              <NodeInspector
-                node={selectedNode}
-                effectiveHumanState={
-                  selectedNode ? effectiveHumanStates.get(selectedNode.id) : undefined
-                }
-                effectiveReworkDetails={
-                  selectedNode
-                    ? (effectiveReworkState.reworkDetailsByNode.get(selectedNode.id) ?? [])
-                    : undefined
-                }
-                priorReviewDecisions={snapshot.review?.decisions ?? []}
-                draftDecisions={draftDecisions}
-                onUpdateDecision={handleUpdateDecision}
-                draftSignoffs={draftSignoffs}
-                clearedSignoffNodeIds={clearedSignoffNodeIds}
-                onUpdateSignoff={handleUpdateSignoff}
-                onHoverImpactNodeIds={setRawImpactNodeIds}
-                allNodeTitlesById={allNodeTitlesById}
-                edges={snapshot.edges}
-                blueprintGoal={snapshot.blueprint.goal}
-                onSelectNode={(nodeId) => {
-                  setSelectedNodeId(nodeId);
-                  setVerifyError(null);
-                }}
-                mode={snapshot.mode}
-                onRequestVerify={handleRequestVerify}
-                verifyingNodeId={verifyingNodeId}
-                verifyError={verifyError}
-                liveVerifyOutput={selectedNode ? verifyStreamByNode[selectedNode.id] : undefined}
-                generalNotes={displayedGeneralNotes}
-                onChangeGeneralNotes={(value) => setDraftGeneralNotes(value)}
-                onNextAttention={attentionNodes.length > 1 ? handleJumpToNextAttention : undefined}
-                onCopyPrompt={() => void handleCopyPromptOnly()}
-                onDispatched={(msg) => {
-                  showToast("success", msg);
-                  void fetchState(false);
-                  void fetchFleet();
-                }}
-                onFocusOrca={
-                  activeWorkspaceId ? () => void handleFocusInOrca(activeWorkspaceId) : undefined
-                }
-                onCloseTerminal={
-                  !snapshot.mode.demo && !snapshot.mode.readonly
-                    ? handleCloseNodeTerminal
-                    : undefined
-                }
-                onOpenDelivery={() => setDeliveryModalOpen(true)}
-                allNodesAccepted={
-                  snapshot.nodes.length > 0 &&
-                  snapshot.nodes.every(
-                    (n) => (effectiveHumanStates.get(n.id) ?? n.humanState) === "human_accepted",
-                  )
-                }
-                apiBase={apiBase}
-                locale={locale}
-                isDemo={snapshot.mode.demo}
-              />
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="min-h-[260px] lg:col-span-4 lg:min-h-0 xl:col-span-3">
-              <FocusList
-                nodes={snapshot.nodes}
-                effectiveStates={effectiveHumanStates}
-                selectedNodeId={selectedNodeId}
-                onSelectNode={(nodeId) => {
-                  setSelectedNodeId(nodeId);
-                  setVerifyError(null);
-                }}
-                scopeDriftFiles={snapshot.scopeDriftFiles}
-                onOpenScopeDrift={() => {
-                  const first = snapshot.scopeDriftFiles[0]?.path;
-                  if (first) setDriftModalFile(first);
-                }}
-                locale={locale}
-                isDemo={snapshot.mode.demo}
-              />
-            </div>
-
-            <div className="min-h-[420px] lg:col-span-8 lg:min-h-0 xl:col-span-9">
-              <NodeInspector
-                node={selectedNode}
-                effectiveHumanState={
-                  selectedNode ? effectiveHumanStates.get(selectedNode.id) : undefined
-                }
-                effectiveReworkDetails={
-                  selectedNode
-                    ? (effectiveReworkState.reworkDetailsByNode.get(selectedNode.id) ?? [])
-                    : undefined
-                }
-                priorReviewDecisions={snapshot.review?.decisions ?? []}
-                draftDecisions={draftDecisions}
-                onUpdateDecision={handleUpdateDecision}
-                draftSignoffs={draftSignoffs}
-                clearedSignoffNodeIds={clearedSignoffNodeIds}
-                onUpdateSignoff={handleUpdateSignoff}
-                onHoverImpactNodeIds={setRawImpactNodeIds}
-                allNodeTitlesById={allNodeTitlesById}
-                edges={snapshot.edges}
-                blueprintGoal={snapshot.blueprint.goal}
-                onSelectNode={(nodeId) => {
-                  setSelectedNodeId(nodeId);
-                  setVerifyError(null);
-                }}
-                mode={snapshot.mode}
-                onRequestVerify={handleRequestVerify}
-                verifyingNodeId={verifyingNodeId}
-                verifyError={verifyError}
-                liveVerifyOutput={selectedNode ? verifyStreamByNode[selectedNode.id] : undefined}
-                generalNotes={displayedGeneralNotes}
-                onChangeGeneralNotes={(value) => setDraftGeneralNotes(value)}
-                onNextAttention={attentionNodes.length > 1 ? handleJumpToNextAttention : undefined}
-                onCopyPrompt={() => void handleCopyPromptOnly()}
-                onDispatched={(msg) => {
-                  showToast("success", msg);
-                  void fetchState(false);
-                  void fetchFleet();
-                }}
-                onFocusOrca={
-                  activeWorkspaceId ? () => void handleFocusInOrca(activeWorkspaceId) : undefined
-                }
-                onCloseTerminal={
-                  !snapshot.mode.demo && !snapshot.mode.readonly
-                    ? handleCloseNodeTerminal
-                    : undefined
-                }
-                onOpenDelivery={() => setDeliveryModalOpen(true)}
-                allNodesAccepted={
-                  snapshot.nodes.length > 0 &&
-                  snapshot.nodes.every(
-                    (n) => (effectiveHumanStates.get(n.id) ?? n.humanState) === "human_accepted",
-                  )
-                }
-                apiBase={apiBase}
-                locale={locale}
-                isDemo={snapshot.mode.demo}
-              />
-            </div>
+            {selectedNode && (
+              <div className="relative min-h-[420px] lg:col-span-6 lg:min-h-0">
+                {drawInspector()}
+                <button
+                  type="button"
+                  onClick={() => setSelectedNodeId(null)}
+                  aria-label={t.homeClosePanel}
+                  title={t.homeClosePanel}
+                  className="motion-surface absolute top-3 right-5 z-10 rounded-lg p-1.5 text-[var(--pl-text-muted)] hover:bg-[var(--pl-surface-hover)] hover:text-[var(--pl-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+                >
+                  <XIcon className="h-4 w-4" />
+                </button>
+              </div>
+            )}
           </>
         )}
       </main>
+
+      {/* Floats, so that the page does not move under the pointer. */}
+      {saveToast && (
+        <div
+          role="status"
+          className={`motion-toast fixed inset-x-4 bottom-6 z-[60] mx-auto flex w-fit max-w-xl items-center justify-between gap-3 rounded-xl border bg-[var(--pl-surface-elevated)] px-4 py-2.5 shadow-[var(--pl-shadow-modal)] ${
+            saveToast.kind === "success"
+              ? "border-[var(--pl-badge-success-border)] text-[var(--pl-badge-success-text)]"
+              : saveToast.kind === "info"
+                ? "border-[var(--pl-badge-warn-border)] text-[var(--pl-badge-warn-text)]"
+                : "border-[var(--pl-badge-danger-border)] text-[var(--pl-badge-danger-text)]"
+          }`}
+        >
+          <div className="caption-4 flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5">
+              {saveToast.kind === "success" ? (
+                <CheckIcon className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <AlertTriangleIcon className="h-3.5 w-3.5 shrink-0" />
+              )}
+              {saveToast.text}
+            </span>
+            {saveToast.showCopyAction && (
+              <button
+                type="button"
+                onClick={() => void handleCopyFeedback()}
+                className="motion-surface caption-3 inline-flex items-center gap-1 rounded-full border border-[var(--pl-badge-success-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-0.5 text-[var(--pl-badge-success-text)] hover:border-[var(--pl-badge-success-dot)] active:scale-[0.98]"
+              >
+                <CopyIcon className="h-3 w-3" />
+                {copyLabel}
+              </button>
+            )}
+            {saveToast.showDispatchAction && !snapshot.mode.demo && !snapshot.mode.readonly && (
+              <button
+                type="button"
+                onClick={() => void handleQuickDispatchFeedback()}
+                className="motion-surface caption-3 inline-flex items-center gap-1 rounded-full border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-2.5 py-0.5 text-[var(--pl-cta-text)] hover:bg-[var(--pl-cta-hover)] active:scale-[0.98]"
+              >
+                {t.dispatchFeedbackBtn}
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-label={t.dismissNotification}
+            onClick={() => setSaveToast(null)}
+            className="motion-surface rounded-lg p-1 hover:bg-[var(--pl-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+          >
+            <XIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* First-Run verifyCmd Confirmation Modal */}
       {pendingVerifyNode && (
@@ -2258,11 +2082,7 @@ export const App: React.FC = () => {
                   {t.verifyModalTitle}
                 </h2>
                 <p className="caption-5 mt-1 text-[var(--pl-text-muted)]">
-                  {t.verifyModalDescPrefix}
-                  <code className="rounded-md border border-[var(--pl-border)] bg-[var(--pl-surface)] px-1.5 py-0.5 text-[var(--pl-text-primary)]">
-                    {pendingVerifyNode.id}
-                  </code>
-                  {t.verifyModalDescSuffix}
+                  {fill(t.verifyModalDesc, { title: pendingVerifyNode.title })}
                 </p>
               </div>
               <button
@@ -2334,7 +2154,7 @@ export const App: React.FC = () => {
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-2">
-                {canMutateScope && (
+                {canMutateScope && canMoveBase(snapshot.git) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -2611,35 +2431,30 @@ export const App: React.FC = () => {
         open={cmdPaletteOpen}
         onClose={() => setCmdPaletteOpen(false)}
         nodes={snapshot.nodes}
-        effectiveStates={effectiveHumanStates}
+        effectiveStates={effective.states}
         fleet={fleet}
         activeWorkspaceId={activeWorkspaceId}
-        viewMode={viewMode}
+        viewMode={view}
         theme={theme}
         locale={locale}
         isDemo={snapshot.mode.demo}
         canMutate={!snapshot.mode.demo && !snapshot.mode.readonly}
-        onSelectNode={(nodeId) => {
-          setSelectedNodeId(nodeId);
-          setVerifyError(null);
-        }}
+        onSelectNode={showNode}
         onSelectWorkspace={handleSelectWorkspace}
-        onChangeViewMode={(nextMode) => {
-          userPickedTabRef.current = true;
-          setViewMode(nextMode);
-        }}
+        onChangeViewMode={setViewMode}
         onToggleTheme={handleToggleTheme}
         onToggleLocale={() => handleChangeLocale(locale === "zh" ? "en" : "zh")}
         onOpenNewRequest={
           !snapshot.mode.demo && !snapshot.mode.readonly
             ? () => {
-                void fetchFleet();
+                void readFleet();
                 setNewReqModalOpen(true);
               }
             : undefined
         }
         onOpenDelivery={() => setDeliveryModalOpen(true)}
-        onCopyPrompt={() => void handleCopyPromptOnly()}
+        onCopyPrompt={() => void handleCopyFeedback()}
+        copyLabel={copyLabel}
         onJumpNextAttention={attentionNodes.length > 0 ? handleJumpToNextAttention : undefined}
       />
 
@@ -2648,7 +2463,7 @@ export const App: React.FC = () => {
         onClose={() => setNewReqModalOpen(false)}
         fleet={fleet}
         onFleetLoaded={setFleet}
-        hostWorkspaceId={hostWorkspaceId}
+        hostWorkspaceId={ownId}
         defaultWorkspaceId={activeWorkspaceId}
         currentNodes={snapshot.nodes.map((n) => ({
           id: n.id,
@@ -2656,19 +2471,16 @@ export const App: React.FC = () => {
           summary: n.summary,
           expectedFiles: n.expectedFiles,
         }))}
-        onSubmitted={({ request, deliveredToWaiters, workspaceId }) => {
-          const toastMsg =
-            request.status === "dispatched" && deliveredToWaiters > 0
-              ? `${t.newRequestToastDispatched} ${request.title}`
-              : request.status === "running"
-                ? `${t.newRequestToastRunning} ${request.title} (${request.runnerLabel})`
-                : `${t.newRequestToastQueued} ${request.title}`;
+        onSubmitted={({ request, deliveredToWaiters, runnerKind, workspaceId }) => {
+          const outcome = describeDispatch(
+            t,
+            requestOutcome(request, runnerKind, deliveredToWaiters),
+          );
           if (!workspaceId || workspaceId === activeWorkspaceId) {
             pendingSelectNodeIdRef.current = request.id;
           }
-          showToast("success", toastMsg);
-          void fetchState(false);
-          void fetchFleet();
+          showToast(outcome.kind, `${request.title}${t.newRequestSaved}${outcome.text}`);
+          refresh();
         }}
         locale={locale}
       />
@@ -2678,8 +2490,8 @@ export const App: React.FC = () => {
         onClose={() => setLaunchModalOpen(false)}
         onProjectReady={({ workspaceId: newWsId, label }) => {
           showToast("success", `${t.launchToastReady} ${label}`);
-          void fetchFleet().then(() => {
-            handleSelectWorkspace(newWsId);
+          void readFleet().then(() => {
+            selectWorkspaceRef.current(newWsId);
           });
         }}
         locale={locale}
@@ -2692,12 +2504,11 @@ export const App: React.FC = () => {
         mode={snapshot.mode}
         locale={locale}
         onCopyText={copyTextToClipboard}
-        onRefreshState={() => {
-          void fetchState(false);
-          void fetchFleet();
-        }}
+        onRefreshState={refresh}
         onToast={showToast}
       />
+
+      {leave.asking && <UnsavedPrompt t={t} onKeep={leave.keep} onDiscard={leave.discard} />}
 
       <ContextModal
         open={contextModalOpen}
@@ -2709,18 +2520,10 @@ export const App: React.FC = () => {
           id: n.id,
           title: getDemoNodeTitle(n.id, n.title, snapshot.mode.demo, locale),
         }))}
-        onSelectNode={(nodeId) => {
-          setSelectedNodeId(nodeId);
-          setVerifyError(null);
-          if (viewMode === "fleet") {
-            setViewMode("map");
-          }
-        }}
+        refreshKey={snapshot}
+        onSelectNode={showNode}
         onCopyText={copyTextToClipboard}
-        onRefreshState={() => {
-          void fetchState(false);
-          void fetchFleet();
-        }}
+        onRefreshState={refresh}
         onToast={showToast}
       />
     </div>

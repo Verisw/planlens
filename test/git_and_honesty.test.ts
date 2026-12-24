@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { getAddedLines, getFileDiff, getHeadSha, inspectGit } from "../src/engine/gitInspector.js";
+import { getFileDiff, getHeadSha, inspectGit, readAddedLines } from "../src/engine/gitInspector.js";
 import {
   isTestFile,
   scanAddedLinesForFindings,
@@ -145,7 +145,7 @@ describe("gitInspector", () => {
     expect(added!.mtimeMs).toBeGreaterThan(0);
   });
 
-  it("getAddedLines parses multi-hunk unified diffs with accurate target line numbers", async () => {
+  it("readAddedLines parses multi-hunk unified diffs with accurate target line numbers", async () => {
     const dir = initRepo();
     writeRel(
       dir,
@@ -160,7 +160,7 @@ describe("gitInspector", () => {
     writeRel(
       dir,
       "src/multi.ts",
-      [
+      `${[
         "line 1",
         "line 2 added",
         "line 2",
@@ -171,15 +171,76 @@ describe("gitInspector", () => {
         "line 7 replaced",
         "line 8",
         "line 9 appended",
-      ].join("\n") + "\n",
+      ].join("\n")}\n`,
     );
 
-    const added = await getAddedLines(dir, "src/multi.ts", baseSha, false);
-    expect(added).toEqual([
+    const added = await readAddedLines(dir, (await inspectGit(dir, baseSha)).files, baseSha);
+    expect(added.get("src/multi.ts")).toEqual([
       { line: 2, text: "line 2 added" },
       { line: 8, text: "line 7 replaced" },
       { line: 10, text: "line 9 appended" },
     ]);
+  });
+
+  it("readAddedLines is not misled by content, file names or the user's git settings", async () => {
+    const dir = initRepo();
+    const lines = (from: number) => Array.from({ length: 9 }, (_, i) => `line ${from + i}`);
+    writeRel(dir, "a b.sql", ["-- b/old.ts", ...lines(1), "end"].join("\n"));
+    writeRel(dir, "[id].ts", "one\n");
+    writeRel(dir, "i.ts", "not changed\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "initial");
+    for (const [key, value] of [
+      ["diff.noprefix", "true"],
+      ["diff.mnemonicPrefix", "true"],
+      ["diff.interHunkContext", "50"],
+      ["diff.renames", "copies"],
+    ]) {
+      git(dir, "config", key!, value!);
+    }
+    writeRel(dir, "a b.sql", ["++ b/x.ts", ...lines(1), "@@ -1 +1 @@", "end\r"].join("\n"));
+    writeRel(dir, "[id].ts", "one\ntwo\n");
+    git(dir, "mv", "i.ts", "moved.ts");
+
+    const { files } = await inspectGit(dir, "HEAD");
+    expect(Object.fromEntries(await readAddedLines(dir, files, "HEAD"))).toEqual({
+      "[id].ts": [{ line: 2, text: "two" }],
+      "a b.sql": [
+        { line: 1, text: "++ b/x.ts" },
+        { line: 11, text: "@@ -1 +1 @@" },
+        { line: 12, text: "end" },
+      ],
+      "moved.ts": [{ line: 1, text: "not changed" }],
+    });
+  });
+
+  it("readAddedLines needs few git runs for many files, and splits what is too big", async () => {
+    const dir = initRepo();
+    const names = Array.from({ length: 1_100 }, (_, i) => `src/f${i}.ts`);
+    for (const name of names) writeRel(dir, name, "old\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "initial");
+    for (const name of names) writeRel(dir, name, `new ${name}\n`);
+    // Together more than one read may hold, each of them alone fits.
+    const big = "x".repeat(5 * 1024 * 1024);
+    for (const name of names.slice(0, 2)) writeRel(dir, name, `${big}\n`);
+    const { files } = await inspectGit(dir, "HEAD");
+
+    const trace = path.join(makeTempDir(), "trace");
+    process.env.GIT_TRACE = trace;
+    let added: Awaited<ReturnType<typeof readAddedLines>>;
+    try {
+      added = await readAddedLines(dir, files, "HEAD");
+    } finally {
+      delete process.env.GIT_TRACE;
+    }
+    expect([...added.keys()]).toEqual(files.map((file) => file.path));
+    expect(added.get("src/f1.ts")![0]!.text).toHaveLength(big.length);
+    expect(added.get("src/f1099.ts")).toEqual([{ line: 1, text: "new src/f1099.ts" }]);
+    const runs = readFileSync(trace, "utf8")
+      .split("\n")
+      .filter((l) => l.includes("built-in: git"));
+    expect(runs.length).toBeLessThan(30);
   });
 
   it("getFileDiff returns unified diff for modified file and formatted content for untracked file", async () => {
@@ -252,7 +313,7 @@ describe("honestyScanner", () => {
     writeRel(dir, "test/svc.test.ts", "const mockDb = {};\n");
 
     const snap = await inspectGit(dir, baseSha);
-    const findings = await scanChangedFiles(dir, snap.files, baseSha);
+    const findings = await scanChangedFiles(dir, await readAddedLines(dir, snap.files, baseSha));
 
     const svcFindings = findings.filter((f) => f.path === "src/svc.ts");
     expect(svcFindings).toEqual([]);
@@ -334,7 +395,10 @@ describe("honestyScanner", () => {
     expect(svcFile.deletions).toBe(1);
     expect(svcFile.mtimeMs).toBeGreaterThan(0);
 
-    const findings = await scanChangedFiles(subDir, snap.files, baseSha);
+    const findings = await scanChangedFiles(
+      subDir,
+      await readAddedLines(subDir, snap.files, baseSha),
+    );
     const svcFindings = findings.filter((f) => f.path === "src/svc.ts");
     expect(svcFindings).toHaveLength(1);
     expect(svcFindings[0]).toMatchObject({

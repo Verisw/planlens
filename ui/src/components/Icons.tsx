@@ -122,12 +122,11 @@ export const RefreshIcon: React.FC<IconProps> = ({ className = "h-3.5 w-3.5" }) 
   </svg>
 );
 
+/** One stroke that is a P and a lens. Its light is always blue: here it says nothing about a project. */
 export const PlanLensLogoIcon: React.FC<IconProps> = ({ className = "h-4 w-4" }) => (
-  <svg viewBox="0 0 24 24" className={className} {...baseProps}>
-    <circle cx="12" cy="12" r="7" />
-    <circle cx="12" cy="12" r="2.25" fill="currentColor" stroke="none" />
-    <line x1="4" y1="6.5" x2="7.5" y2="6.5" />
-    <line x1="16.5" y1="17.5" x2="20" y2="17.5" />
+  <svg viewBox="0 0 24 24" className={className} {...baseProps} strokeWidth={2.3}>
+    <path d="M6.4 20.1V9.5a5.6 5.6 0 1 1 5.6 5.6h-1.9" />
+    <circle cx="12" cy="9.5" r="2.15" fill="var(--pl-accent)" stroke="none" />
   </svg>
 );
 

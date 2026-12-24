@@ -3,7 +3,13 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { listFleetEntries, registerFleetServer } from "./fleetRegistry.js";
+import {
+  computeWorkspaceId,
+  findService,
+  listFleetEntries,
+  pickAgentFolders,
+  registerFleetServer,
+} from "./fleetRegistry.js";
 import { getHeadSha } from "./gitInspector.js";
 import { type RunnerModelOption, resolveExecutable } from "./runners.js";
 import { atomicWriteJson } from "./schema.js";
@@ -508,11 +514,20 @@ export async function ensureStarterBlueprint(params: {
   });
 }
 
+/** A project has a service, but that does not answer; a second one would take its place. */
+export class ServiceBusyError extends Error {}
+
 export async function spawnPlanlensWorker(params: {
   targetDir: string;
   title?: string;
   goal?: string;
   cliEntryPath?: string;
+  /** Any free one without it. */
+  port?: number;
+  /** Where the AI tools are signed in, for what is not set here. Anything else is left out. */
+  env?: Record<string, string>;
+  plan?: string;
+  waitMs?: number;
 }): Promise<{
   workspaceId: string;
   port: number;
@@ -522,16 +537,16 @@ export async function spawnPlanlensWorker(params: {
 }> {
   const normalizedTarget = normalizeFsPath(params.targetDir);
 
-  // Reuse already-running worker if present
-  const existing = listFleetEntries().find(
-    (entry) => normalizeFsPath(entry.cwd) === normalizedTarget,
-  );
-  if (existing) {
+  const living = await findService(normalizedTarget);
+  if (living.answer === "busy") {
+    throw new ServiceBusyError(`The service of ${normalizedTarget} is busy`);
+  }
+  if (living.answer === "ours") {
+    const { port } = living;
     return {
-      workspaceId: existing.workspaceId,
-      port: existing.port,
-      url: `http://127.0.0.1:${existing.port}/`,
-      pid: existing.pid,
+      workspaceId: computeWorkspaceId(normalizedTarget),
+      port,
+      url: `http://127.0.0.1:${port}/`,
       alreadyRunning: true,
     };
   }
@@ -550,11 +565,14 @@ export async function spawnPlanlensWorker(params: {
 
   // Spawn fully detached with stdio: "ignore" so there are no parent pipes
   // to break and trigger EPIPE crashes on subsequent activity console logs.
-  const child = spawn(process.execPath, [cliEntryPath, "open", "--no-open", "--port", "0"], {
+  const { port = 0, env, plan, waitMs = 8_000 } = params;
+  const args = [cliEntryPath, "open", "--no-open", "--port", String(port)];
+  if (plan) args.push(`--plan=${plan}`);
+  const child = spawn(process.execPath, args, {
     cwd: normalizedTarget,
     detached: true,
     stdio: "ignore",
-    env: { ...process.env },
+    env: { ...process.env, ...pickAgentFolders(env), ...pickAgentFolders() },
   });
 
   let earlyError: Error | null = null;
@@ -572,24 +590,18 @@ export async function spawnPlanlensWorker(params: {
   child.once("exit", onExit);
 
   const serverInfoPath = path.join(normalizedTarget, ".planlens", "server.json");
-  const deadline = Date.now() + 8_000;
+  const deadline = Date.now() + waitMs;
   let started: { workspaceId: string; port: number } | undefined;
 
   try {
     while (Date.now() < deadline) {
-      if (earlyError) {
-        throw earlyError;
-      }
-
-      const matched = listFleetEntries().find(
-        (entry) =>
-          entry.port > 0 &&
-          ((typeof child.pid === "number" && entry.pid === child.pid) ||
-            normalizeFsPath(entry.cwd) === normalizedTarget),
-      );
+      const matched = listFleetEntries().find((entry) => entry.pid === child.pid);
       if (matched) {
         started = { workspaceId: matched.workspaceId, port: matched.port };
         break;
+      }
+      if (earlyError) {
+        throw earlyError;
       }
 
       if (typeof child.pid === "number" && existsSync(serverInfoPath)) {
@@ -654,7 +666,7 @@ export async function bootstrapLocalGitFolder(params: {
   const readmeLines = [
     `# ${params.title}`,
     "",
-    params.goal?.trim() || "Initialized via PlanLens Fleet Cockpit.",
+    params.goal?.trim() || "Started with PlanLens.",
     "",
   ];
   writeFileSync(path.join(params.targetDir, "README.md"), readmeLines.join("\n"), "utf8");

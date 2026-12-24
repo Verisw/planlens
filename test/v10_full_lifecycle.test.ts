@@ -211,28 +211,20 @@ setTimeout(() => {
       expect(reviewRes.status).toBe(200);
       const reviewBody = (await reviewRes.json()) as {
         delivery?: {
-          dispatchedRunnerLabel?: string;
-          dispatchedRequestId?: string;
+          dispatch?: { status: string; requestId?: string };
         };
       };
-      expect(reviewBody.delivery?.dispatchedRunnerLabel).toBe("仅存需求箱");
-      expect(reviewBody.delivery?.dispatchedRequestId).toBeTruthy();
+      expect(reviewBody.delivery?.dispatch?.status).toBe("inbox");
+      expect(reviewBody.delivery?.dispatch?.requestId).toBeTruthy();
 
       // 4. Batch verify all nodes with verifyCmd
       const verifyAllRes = await fetch(`${server.url}/api/verify/all`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ onlyUnverified: false }),
+        body: "{}",
       });
       expect(verifyAllRes.status).toBe(200);
-      const verifyAllBody = (await verifyAllRes.json()) as {
-        ranCount: number;
-        passedCount: number;
-        failedCount: number;
-      };
-      expect(verifyAllBody.ranCount).toBe(1);
-      expect(verifyAllBody.passedCount).toBe(1);
-      expect(verifyAllBody.failedCount).toBe(0);
+      expect(await verifyAllRes.json()).toEqual({ ranCount: 1, failedCount: 0 });
       expect(existsSync(path.join(dir, ".planlens", "evidence.json"))).toBe(true);
 
       // 5. GET /api/delivery/status sees uncommitted src/core.ts (excluding .planlens/) and blockers
@@ -315,7 +307,12 @@ setTimeout(() => {
     initRepo(dir);
     writeFileSync(path.join(dir, "src", "core.ts"), "export const v = 2;\n");
 
-    const server = await startServer({ cwd: dir, port: 0 });
+    const server = await startServer({
+      cwd: dir,
+      port: 0,
+      autoVerifyQuietMs: 200,
+      isBusy: () => false,
+    });
     try {
       // 1. Accept n1 after passing verify
       const verifyRes = await fetch(`${server.url}/api/verify`, {
@@ -360,30 +357,30 @@ setTimeout(() => {
         "human_accepted",
       );
 
-      // 3. Edit src/core.ts -> background auto-reverify runs and heals n1 back to human_accepted with zero manual clicks
+      // 3. Edit src/core.ts -> n1 stays accepted, and the background check verifies the new code with zero manual clicks
       await new Promise((resolve) => setTimeout(resolve, 60));
       writeFileSync(path.join(dir, "src", "core.ts"), "export const v = 3;\n");
 
-      let healed = false;
-      for (let i = 0; i < 20; i++) {
+      let reverified = false;
+      // The check waits until the code has been still for a while.
+      for (let i = 0; i < 80; i++) {
         const stRes = await fetch(`${server.url}/api/state`);
         const st = (await stRes.json()) as {
           nodes: Array<{
             id: string;
             humanState: string;
-            autoReverifiedAt?: string;
-            signoffStale?: boolean;
+            status: string;
           }>;
         };
         const n1 = st.nodes.find((n) => n.id === "n1")!;
-        if (n1.humanState === "human_accepted" && n1.autoReverifiedAt) {
-          healed = true;
-          expect(n1.signoffStale).toBeUndefined();
+        expect(n1.humanState).toBe("human_accepted");
+        if (n1.status === "verified") {
+          reverified = true;
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 150));
       }
-      expect(healed).toBe(true);
+      expect(reverified).toBe(true);
 
       // 4. Add a second accepted node via blueprint & seal via POST /api/iterations/archive
       const bpPath = path.join(dir, ".planlens", "blueprint.json");

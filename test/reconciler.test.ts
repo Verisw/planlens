@@ -245,7 +245,8 @@ describe("reconcileState", () => {
     expect(byId.get("n-in-progress")?.status).toBe("in_progress");
     expect(byId.get("n-in-progress")?.unmatchedExpectedGlobs).toEqual(["test/inProgress.test.ts"]);
     expect(byId.get("n-all-touched")?.status).toBe("implemented_unverified");
-    expect(byId.get("n-warned")?.status).toBe("implemented_unverified");
+    // What the scan found is a remark.
+    expect(byId.get("n-warned")?.status).toBe("verified");
     expect(byId.get("n-warned")?.findings).toHaveLength(1);
 
     expect(snapshot.scopeDriftFiles.map((f) => f.path)).toEqual(["package.json"]);
@@ -254,10 +255,10 @@ describe("reconcileState", () => {
     expect(snapshot.mode).toEqual({ demo: false, readonly: false });
     expect(snapshot.summary).toEqual({
       totalNodes: 6,
-      verifiedCount: 1,
+      verifiedCount: 2,
       failedOrDriftCount: 1,
       inProgressCount: 1,
-      unverifiedCount: 2,
+      unverifiedCount: 1,
       notStartedCount: 1,
       pendingAssumptionsCount: 0,
       warningsCount: 1,
@@ -265,8 +266,10 @@ describe("reconcileState", () => {
       needsReworkCount: 0,
       blockedUpstreamCount: 0,
       inProgressHumanCount: 3,
-      readyForReviewCount: 2,
+      readyForReviewCount: 0,
+      checkedCount: 2,
       humanAcceptedCount: 0,
+      existingCount: 0,
     });
   });
 
@@ -321,7 +324,7 @@ describe("reconcileState", () => {
     expect(snapshot.nodes[0].status).toBe("implemented_unverified");
   });
 
-  it("keeps drift_or_failed priority over honesty warnings and stale evidence", () => {
+  it("keeps drift_or_failed priority over honesty warnings", () => {
     const blueprint: Blueprint = {
       version: "1.0",
       title: "Priority Test",
@@ -329,7 +332,7 @@ describe("reconcileState", () => {
         {
           id: "n1",
           title: "Node 1",
-          summary: "Failed and warned and stale",
+          summary: "Failed and warned",
           expectedFiles: ["src/a.ts"],
         },
       ],
@@ -358,7 +361,7 @@ describe("reconcileState", () => {
           status: "modified",
           additions: 1,
           deletions: 0,
-          mtimeMs: Date.parse("2026-01-01T12:00:00.000Z"),
+          mtimeMs: Date.parse("2026-01-01T09:00:00.000Z"),
         },
       ]),
       findings: [{ path: "src/a.ts", line: 1, marker: "FIXME", snippet: "// FIXME" }],
@@ -367,7 +370,7 @@ describe("reconcileState", () => {
     expect(snapshot.nodes[0].status).toBe("drift_or_failed");
   });
 
-  it("downgrades in_progress to implemented_unverified when a non-test honesty warning is present", () => {
+  it("leaves work in progress when it holds a placeholder", () => {
     const blueprint: Blueprint = {
       version: "1.0",
       title: "In Progress Warning",
@@ -398,7 +401,7 @@ describe("reconcileState", () => {
       findings: [{ path: "src/a.ts", line: 4, marker: "stub", snippet: "// stub" }],
     });
 
-    expect(snapshot.nodes[0].status).toBe("implemented_unverified");
+    expect(snapshot.nodes[0].status).toBe("in_progress");
   });
 
   it("tracks review decisions and drops stale assumption decisions", () => {
@@ -573,7 +576,7 @@ describe("runVerification", () => {
       "utf8",
     );
 
-    const first = await runVerification({
+    const { runs: first } = await runVerification({
       cwd: dir,
       cmd: "echo seed",
       nodeIds: [null],
@@ -584,7 +587,7 @@ describe("runVerification", () => {
     expect(first[0].exitCode).toBe(0);
     expect(first[0].nodeId).toBeUndefined();
 
-    const runs = await runVerification({
+    const { runs } = await runVerification({
       cwd: dir,
       cmd: `node "${path.join(dir, "prep.js")}"`,
       nodeIds: ["n1"],
@@ -618,7 +621,6 @@ describe("demoData", () => {
 
     const statuses = new Set(snap.nodes.map((n) => n.status));
     expect(statuses.has("verified")).toBe(true);
-    expect(statuses.has("implemented_unverified")).toBe(true);
     expect(statuses.has("in_progress")).toBe(true);
     expect(statuses.has("not_started")).toBe(true);
 
@@ -723,14 +725,14 @@ describe("demoData", () => {
     const oldNode = snapshot.nodes.find((n) => n.id === "n-old")!;
     const newNode = snapshot.nodes.find((n) => n.id === "n-new")!;
     expect(oldNode.humanState).toBe("human_accepted");
-    expect(oldNode.signoffStale).toBeUndefined();
+    expect(oldNode.changedSinceAccepted).toBeUndefined();
     expect(oldNode.sharedFileUpdates).toEqual([
       { nodeId: "n-new", title: "New Requirement", files: ["src/shared.ts"] },
     ]);
-    expect(newNode.humanState).toBe("ready_for_review");
+    expect(newNode.humanState).toBe("in_progress");
   });
 
-  it("still invalidates accepted node when an exclusive (unclaimed) file changes after sign-off", () => {
+  it("notes on an accepted node that an exclusive (unclaimed) file changed after sign-off", () => {
     const signoffAt = "2026-01-01T10:00:00.000Z";
     const newerMtime = Date.parse("2026-01-01T12:00:00.000Z");
 
@@ -777,12 +779,12 @@ describe("demoData", () => {
     });
 
     const oldNode = snapshot.nodes.find((n) => n.id === "n-old")!;
-    expect(oldNode.humanState).toBe("ready_for_review");
-    expect(oldNode.signoffStale).toBe(true);
+    expect(oldNode.humanState).toBe("human_accepted");
+    expect(oldNode.changedSinceAccepted).toBe(true);
     expect(oldNode.sharedFileUpdates).toBeUndefined();
   });
 
-  it("drops accepted node out of human_accepted if regression verify fails even when shared file is claimed", () => {
+  it("shows that an accepted node fails regression verify even when shared file is claimed", () => {
     const signoffAt = "2026-01-01T10:00:00.000Z";
     const newerMtime = Date.parse("2026-01-01T12:00:00.000Z");
 
@@ -843,17 +845,18 @@ describe("demoData", () => {
 
     const oldNode = snapshot.nodes.find((n) => n.id === "n-old")!;
     expect(oldNode.status).toBe("drift_or_failed");
-    expect(oldNode.humanState).not.toBe("human_accepted");
+    expect(oldNode.humanState).toBe("human_accepted");
+    expect(snapshot.overallStatus).toBe("changes_requested");
   });
 
-  it("auto-heals accepted node when fresh passing verification runs after exclusive code edits", () => {
+  it("verifies an accepted node again when a check passes after exclusive code edits", () => {
     const signoffAt = "2026-01-01T10:00:00.000Z";
     const newerMtime = Date.parse("2026-01-01T12:00:00.000Z");
     const passedAt = "2026-01-01T12:01:00.000Z";
 
     const blueprint: Blueprint = {
       version: "1.0",
-      title: "Auto Reverify Heal",
+      title: "Auto Reverify",
       nodes: [
         {
           id: "n-old",
@@ -902,8 +905,8 @@ describe("demoData", () => {
 
     const node = snapshot.nodes[0]!;
     expect(node.humanState).toBe("human_accepted");
-    expect(node.signoffStale).toBeUndefined();
-    expect(node.autoReverifiedAt).toBe(passedAt);
+    expect(node.status).toBe("verified");
+    expect(node.changedSinceAccepted).toBe(true);
     expect(node.needsAutoReverify).toBeUndefined();
   });
 

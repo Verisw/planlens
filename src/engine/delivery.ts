@@ -1,12 +1,32 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { WorkbenchSnapshot } from "./reconciler.js";
+import { groupFailing, listOffGuard } from "./attention.js";
+import { hasFailed } from "./attribution.js";
+import { describeSetup, isIdle } from "./brokenWork.js";
+import { plain } from "./exampleCheck.js";
+import type { ExampleView } from "./exampleViews.js";
+import { shortRef } from "./feedback.js";
+import { maskKnownSecrets, maskOutputTail } from "./knownSecrets.js";
+import { hasFailedLast, whatIsInTheWay } from "./milestoneChecks.js";
+import {
+  type HumanNodeState,
+  isFinished,
+  isFinishedButFailing,
+  type ReconciledNode,
+  type WorkbenchSnapshot,
+} from "./reconciler.js";
+import { redactSecrets } from "./secretPatterns.js";
+import { isSentBack } from "./standing.js";
 
 const execFileAsync = promisify(execFile);
 
+/** How much of what a hook said is passed on. */
+const MAX_SAID = 1_000;
+
 export interface DeliveryFileChange {
   path: string;
+  /** Two letters as git has them, first for what is staged. */
   status: string;
 }
 
@@ -14,8 +34,9 @@ export interface DeliveryStatus {
   branch: string;
   headSha: string;
   baseRef: string;
+  /** Without what the project had before the plan, like the counts below. */
   totalNodes: number;
-  acceptedCount: number;
+  doneCount: number;
   verifiedCount: number;
   verifiableCount: number;
   pendingDecisionCount: number;
@@ -26,45 +47,54 @@ export interface DeliveryStatus {
   aheadCommitCount: number;
   readyToDeliver: boolean;
   blockers: string[];
+  /** Those that make a commit ask once more: what fails, or was not checked on this code. */
+  doubts: string[];
+  /** Ids of confirmed examples without a result for the code as it is now. */
+  examplesToRun: string[];
   suggestedCommitMessage: string;
   deliverySummaryMarkdown: string;
 }
 
-function isPlanlensInternal(filePath: string): boolean {
-  const normalized = filePath
-    .replace(/\\/g, "/")
-    .replace(/^"+|"+$/g, "")
-    .replace(/^(?:\.\/)+/, "");
-  return normalized === ".planlens" || normalized.startsWith(".planlens/");
-}
-
-async function execGit(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", ["-c", "core.quotepath=false", ...args], {
+async function execGit(cwd: string, args: string[], input = ""): Promise<string> {
+  const run = execFileAsync("git", ["-c", "core.quotepath=false", ...args], {
     cwd,
     encoding: "utf8",
     maxBuffer: 4 * 1024 * 1024,
   });
-  return stdout;
+  // Git may be done before it has read all of it.
+  run.child.stdin?.on("error", () => undefined).end(input);
+  return (await run).stdout;
 }
 
-function parsePorcelainStatus(output: string): DeliveryFileChange[] {
+/** Everything that is not committed, without the records of PlanLens: what a commit takes. */
+async function listUncommitted(cwd: string): Promise<DeliveryFileChange[]> {
+  const all = ["--untracked-files=all", "--", ":/", ":!.planlens"];
+  const entries = (await execGit(cwd, ["status", "--porcelain", "-z", ...all])).split("\0");
   const changes: DeliveryFileChange[] = [];
-  for (const rawLine of output.split(/\r?\n/)) {
-    if (rawLine.length < 4) continue;
-    const statusCode = rawLine.slice(0, 2).trim() || "M";
-    let filePath = rawLine.slice(3).trim();
-    const arrowIdx = filePath.indexOf(" -> ");
-    if (arrowIdx >= 0) {
-      filePath = filePath.slice(arrowIdx + 4).trim();
-    }
-    if (filePath.startsWith('"') && filePath.endsWith('"')) {
-      filePath = filePath.slice(1, -1);
-    }
-    if (!filePath || isPlanlensInternal(filePath)) continue;
-    changes.push({ path: filePath, status: statusCode });
+  for (let i = 0; i < entries.length - 1; i += 1) {
+    const status = entries[i]!.slice(0, 2);
+    changes.push({ path: entries[i]!.slice(3), status });
+    // The name it had before follows.
+    if (/[RC]/.test(status)) i += 1;
   }
   return changes;
 }
+
+/** Nothing checks it, and nobody was told what to look at. */
+const isBare = ({ openBecause }: ReconciledNode): boolean =>
+  openBecause !== undefined && "noCheck" in openBecause;
+
+/**
+ * What a delivery takes along: finished work, and what nothing checks, which the owner is told
+ * before. Not what failed last, before it passes, nor what is only on another branch.
+ */
+export const isDeliverable = (node: ReconciledNode): boolean =>
+  !node.iterationId &&
+  !hasFailedLast(node.checks) &&
+  node.checks.level !== "elsewhere" &&
+  (node.humanState === "human_accepted" || node.humanState === "checked" || isBare(node));
+
+const isPlanned = ({ humanState }: ReconciledNode): boolean => humanState !== "existing";
 
 function buildSuggestedCommitMessage(
   cwd: string,
@@ -72,12 +102,14 @@ function buildSuggestedCommitMessage(
   locale: "zh" | "en" = "zh",
 ): string {
   const isZh = locale === "zh";
-  const scope = path.basename(cwd).replace(/[^a-zA-Z0-9_-]/g, "") || "app";
-  const accepted = snapshot.nodes.filter((n) => n.humanState === "human_accepted");
+  const folder = snapshot.mode.demo ? "payments" : path.basename(cwd);
+  const scope = folder.replace(/[^a-zA-Z0-9_-]/g, "") || "app";
+  const planned = snapshot.nodes.filter(isPlanned);
+  const done = planned.filter(isDeliverable);
   const targetNodes =
-    accepted.length > 0
-      ? accepted
-      : snapshot.nodes.filter(
+    done.length > 0
+      ? done
+      : planned.filter(
           (n) =>
             n.matchedFiles.length > 0 ||
             n.humanState === "ready_for_review" ||
@@ -111,7 +143,7 @@ function buildDeliverySummaryMarkdown(
     branch: string;
     baseRef: string;
     aheadCommitCount: number;
-    acceptedCount: number;
+    doneCount: number;
     verifiedCount: number;
     verifiableCount: number;
     uncommittedFiles: DeliveryFileChange[];
@@ -119,6 +151,7 @@ function buildDeliverySummaryMarkdown(
   locale: "zh" | "en",
 ): string {
   const isZh = locale === "zh";
+  const nodes = snapshot.nodes.filter(isPlanned);
   const lines: string[] = [`## ${snapshot.blueprint.title}`, ""];
   if (snapshot.blueprint.goal?.trim()) {
     lines.push(
@@ -130,29 +163,29 @@ function buildDeliverySummaryMarkdown(
   }
   lines.push(
     isZh
-      ? `- **分支：** \`${statusMeta.branch || "(detached)"}\`（相对基准 \`${statusMeta.baseRef.slice(0, 8)}\` 领先 ${statusMeta.aheadCommitCount} 个提交）`
-      : `- **Branch:** \`${statusMeta.branch || "(detached)"}\` (${statusMeta.aheadCommitCount} commit(s) ahead of \`${statusMeta.baseRef.slice(0, 8)}\`)`,
+      ? `- **分支：** \`${statusMeta.branch || "没有分支"}\`（从 \`${shortRef(statusMeta.baseRef)}\` 算起，有 ${statusMeta.aheadCommitCount} 个新提交）`
+      : `- **Branch:** \`${statusMeta.branch || "none"}\` (${statusMeta.aheadCommitCount} new commit(s) since \`${shortRef(statusMeta.baseRef)}\`)`,
     isZh
-      ? `- **人工验收：** ${statusMeta.acceptedCount}/${snapshot.nodes.length}`
-      : `- **Human Sign-off:** ${statusMeta.acceptedCount}/${snapshot.nodes.length}`,
+      ? `- **做完了：** ${statusMeta.doneCount}/${nodes.length}`
+      : `- **Done:** ${statusMeta.doneCount}/${nodes.length}`,
     isZh
-      ? `- **自动化验证：** ${statusMeta.verifiedCount}/${snapshot.nodes.length}（${statusMeta.verifiableCount} 个节点配置了验证命令）`
-      : `- **Automated Verification:** ${statusMeta.verifiedCount}/${snapshot.nodes.length} (${statusMeta.verifiableCount} verifiable)`,
+      ? `- **检查通过：** ${statusMeta.verifiedCount}/${nodes.length}（有检查命令的 ${statusMeta.verifiableCount} 个）`
+      : `- **Checks passed:** ${statusMeta.verifiedCount}/${nodes.length} (${statusMeta.verifiableCount} have a check of their own)`,
     isZh
-      ? `- **工作区未提交文件：** ${statusMeta.uncommittedFiles.length}`
-      : `- **Uncommitted Workspace Files:** ${statusMeta.uncommittedFiles.length}`,
+      ? `- **还没提交的文件：** ${statusMeta.uncommittedFiles.length}`
+      : `- **Files not committed yet:** ${statusMeta.uncommittedFiles.length}`,
     "",
-    isZh ? "### 交付能力清单" : "### Delivered Milestones",
+    isZh ? "### 里程碑" : "### Milestones",
   );
 
-  for (const node of snapshot.nodes) {
+  for (const node of nodes) {
     const icon =
-      node.humanState === "human_accepted"
-        ? "✅"
-        : node.humanState === "ready_for_review"
-          ? "🟡"
-          : node.humanState === "needs_rework"
-            ? "🔴"
+      node.humanState === "needs_rework" || isFinishedButFailing(node)
+        ? "🔴"
+        : isFinished(node)
+          ? "✅"
+          : node.humanState === "ready_for_review"
+            ? "🟡"
             : "⏳";
     lines.push(`- ${icon} **${node.title}** — ${node.summary}`);
     if (node.behaviorDeltas && node.behaviorDeltas.length > 0) {
@@ -165,28 +198,151 @@ function buildDeliverySummaryMarkdown(
   return lines.join("\n");
 }
 
+const namesOf = (examples: ExampleView[], isZh: boolean): string =>
+  examples
+    .map((example) => {
+      const why = whatIsInTheWay(example);
+      return `${example.label} ${example.title}${why && (isZh ? `（${why}）` : ` (${why})`)}`;
+    })
+    .join(isZh ? "、" : ", ");
+
+/** Confirmed examples whose result is about earlier code. */
+const listToRun = (examples: ExampleView[]): ExampleView[] =>
+  examples.filter(
+    ({ isConfirmed, counts, state, isEarlier }) =>
+      isConfirmed && counts && (state === "changed" || state === "not-run" || isEarlier),
+  );
+
+/** What fails or was not checked on this code. The list on the page decides what fails. */
+function listDoubts({ nodes, examples = [] }: WorkbenchSnapshot, isZh: boolean): string[] {
+  const setup = describeSetup({ nodes, examples }, isZh ? "zh" : "en");
+  const join = (items: string[]) => items.join(isZh ? "、" : ", ");
+  const failing = groupFailing(nodes).map(({ nodes: [first, ...others], culprits }) => {
+    const more = isZh ? ` 等 ${others.length + 1} 个` : ` and ${others.length} more`;
+    const why = isZh ? `（${join(culprits)}）` : ` (${join(culprits)})`;
+    return `${first!.title}${others.length > 0 ? more : ""}${why}`;
+  });
+  const offGuard = listOffGuard(nodes, examples).filter(({ advice }) => advice !== "wording-waits");
+  const nameWith = (title: string, some: ExampleView[]) => {
+    const command = `\`planlens verify ${some.map(({ label }) => label).join(" ")}\``;
+    const names = namesOf(some, isZh);
+    return (
+      some.length > 0 &&
+      (isZh
+        ? `${title}：${names}。改好后运行 ${command}。`
+        : `${title}: ${names}. Run ${command} after the fix.`)
+    );
+  };
+  // Finished long ago and never checked on this computer is no news.
+  const unchecked = nodes.filter((node) => {
+    const { checks, verifyCmd, latestEvidence, evidenceStale, iterationId, lacks } = node;
+    return (
+      isFinished(node) &&
+      !lacks &&
+      checks.level !== "failed" &&
+      checks.level !== "elsewhere" &&
+      Boolean(verifyCmd?.trim() || hasFailed(latestEvidence)) &&
+      (latestEvidence ? evidenceStale : isPlanned(node) && !iterationId)
+    );
+  });
+  const bare = nodes.filter(isBare);
+  const toRun = listToRun(examples).filter((example) => !offGuard.includes(example));
+  return [
+    failing.length > 0 &&
+      (isZh
+        ? `做好的东西现在没过检查：${join(failing)}。`
+        : `Finished work fails its check: ${join(failing)}.`),
+    nameWith(
+      isZh ? "确认过的例子没过" : "Confirmed examples fail",
+      offGuard.filter((example) => !isIdle(example)),
+    ),
+    nameWith(
+      isZh ? "确认过的例子现在看不出好坏" : "Confirmed examples show nothing now",
+      offGuard.filter(isIdle),
+    ),
+    setup,
+    unchecked.length > 0 &&
+      (isZh
+        ? `做好的东西改过以后还没重查：${join(unchecked.map(({ title }) => title))}。`
+        : `Finished work was not checked on the code as it is now: ${join(unchecked.map(({ title }) => title))}.`),
+    bare.length > 0 &&
+      (isZh
+        ? `没有检查、也没人看过，提交就算做完了：${join(bare.map(({ title }) => title))}。`
+        : `Nothing checks these and nobody looked at them; a commit counts them as done: ${join(bare.map(({ title }) => title))}.`),
+    toRun.length > 0 &&
+      (isZh
+        ? `有 ${toRun.length} 条例子还没用现在的代码跑过：${join(toRun.map(({ label }) => label))}。`
+        : `${toRun.length} example(s) have not run on the code as it is now: ${join(toRun.map(({ label }) => label))}.`),
+  ].filter((text): text is string => typeof text === "string");
+}
+
+const UNSETTLED: Record<"zh" | "en", Partial<Record<HumanNodeState, string>>> = {
+  zh: {
+    needs_rework: "打回了，等 AI 重做",
+    ready_for_review: "等你看",
+    needs_decision: "等你拍板",
+  },
+  en: {
+    needs_rework: "sent back, the AI has to redo it",
+    ready_for_review: "waits for you to look at it",
+    needs_decision: "waits for your decision",
+  },
+};
+
+/**
+ * Work that is not settled and has changes, which only show compared with the base. Undefined when
+ * the base can move without losing anything.
+ */
+export function describeUnsettled(
+  nodes: ReconciledNode[],
+  locale: "zh" | "en",
+): string | undefined {
+  const isZh = locale === "zh";
+  const open = nodes.filter(
+    (node) =>
+      node.humanState === "needs_rework" ||
+      node.humanState === "ready_for_review" ||
+      (!isFinished(node) && node.matchedFiles.length > 0),
+  );
+  if (open.length === 0) return undefined;
+  const names = open.map(({ title, humanState }) => {
+    const state = UNSETTLED[locale][humanState] ?? (isZh ? "还在做" : "still being built");
+    return isZh ? `${title}（${state}）` : `${title} (${state})`;
+  });
+  return isZh
+    ? `起点一动，就看不出这些改过什么了：${names.join("、")}。先把它们做完，再重新算起。`
+    : `Once the base moves, nobody can tell what changed in these: ${names.join(", ")}. Finish them first.`;
+}
+
 export async function getDeliveryStatus(
   cwd: string,
   snapshot: WorkbenchSnapshot,
   locale: "zh" | "en" = "zh",
 ): Promise<DeliveryStatus> {
   const isZh = locale === "zh";
-  const totalNodes = snapshot.nodes.length;
-  const acceptedCount = snapshot.nodes.filter((n) => n.humanState === "human_accepted").length;
-  const verifiedCount = snapshot.nodes.filter((n) => n.status === "verified").length;
-  const verifiableCount = snapshot.nodes.filter((n) => Boolean(n.verifyCmd?.trim())).length;
+  const planned = snapshot.nodes.filter(isPlanned);
+  const totalNodes = planned.length;
+  const doneCount = planned.filter(isFinished).length;
+  const verifiedCount = planned.filter((n) => n.status === "verified").length;
+  const verifiableCount = planned.filter((n) => Boolean(n.verifyCmd?.trim())).length;
   const pendingDecisionCount = snapshot.summary.pendingAssumptionsCount;
-  const reworkCount = snapshot.summary.needsReworkCount ?? 0;
+  // What only builds on such work is not counted again.
+  const reworkCount = snapshot.nodes.filter(isSentBack).length;
   const scopeDriftCount = snapshot.summary.scopeDriftCount;
   const warningsCount = snapshot.summary.warningsCount;
 
   let uncommittedFiles: DeliveryFileChange[] = [];
   let aheadCommitCount = 0;
 
-  if (snapshot.git.isGitRepo) {
+  if (snapshot.mode.demo) {
+    // The folder it was started in has nothing to do with it.
+    uncommittedFiles = snapshot.git.files.map(({ path: file, status }) => ({
+      path: file,
+      status: status === "added" ? "A" : "M",
+    }));
+  } else if (snapshot.git.isGitRepo) {
     try {
-      const porcelain = await execGit(cwd, ["status", "--porcelain", "--untracked-files=all"]);
-      uncommittedFiles = parsePorcelainStatus(porcelain);
+      uncommittedFiles = await listUncommitted(cwd);
     } catch {
       uncommittedFiles = [];
     }
@@ -205,59 +361,80 @@ export async function getDeliveryStatus(
     }
   }
 
+  const examples = snapshot.examples ?? [];
   const blockers: string[] = [];
-  if (totalNodes === 0) {
-    blockers.push(isZh ? "蓝图尚无任何节点，请先创建或整理蓝图。" : "Blueprint has no nodes yet.");
-  }
-  if (acceptedCount < totalNodes) {
-    const remaining = totalNodes - acceptedCount;
+  const namesIn = (...states: HumanNodeState[]) =>
+    planned
+      .filter((node) => states.includes(node.humanState) && !isBare(node))
+      .map(({ title }) => title);
+  const undone = namesIn("waiting", "in_progress", "blocked_upstream");
+  if (undone.length > 0) {
     blockers.push(
       isZh
-        ? `仍有 ${remaining} 个节点尚未完成人工验收（${acceptedCount}/${totalNodes}）。`
-        : `${remaining} node(s) still await human sign-off (${acceptedCount}/${totalNodes}).`,
+        ? `还有 ${undone.length} 个没做完：${undone.join("、")}。`
+        : `${undone.length} milestone(s) are not done: ${undone.join(", ")}.`,
+    );
+  }
+  const unseen = namesIn("ready_for_review");
+  if (unseen.length > 0) {
+    blockers.push(
+      isZh
+        ? `有 ${unseen.length} 个要你看一眼：${unseen.join("、")}。`
+        : `${unseen.length} milestone(s) wait for you to look: ${unseen.join(", ")}.`,
     );
   }
   if (pendingDecisionCount > 0) {
     blockers.push(
       isZh
-        ? `仍有 ${pendingDecisionCount} 个待拍板假设未处理。`
-        : `${pendingDecisionCount} pending assumption(s) need decisions.`,
+        ? `还有 ${pendingDecisionCount} 个问题等你拍板。`
+        : `${pendingDecisionCount} question(s) wait for your decision.`,
     );
   }
   if (reworkCount > 0) {
     blockers.push(
-      isZh ? `仍有 ${reworkCount} 个节点处于返工状态。` : `${reworkCount} node(s) require rework.`,
+      isZh
+        ? `有 ${reworkCount} 个打回了，还没重做完。`
+        : `${reworkCount} milestone(s) were sent back and are not done again.`,
     );
+  }
+  const doubts = listDoubts(snapshot, isZh);
+  blockers.push(...doubts);
+  const choices = examples.filter(({ advice }) => advice === "wording-waits");
+  if (choices.length > 0) {
+    const names = namesOf(choices, isZh);
+    blockers.push(isZh ? `等你选新写法还是旧写法：${names}。` : `Choose a wording: ${names}.`);
   }
   if (warningsCount > 0) {
     blockers.push(
       isZh
-        ? `诚实扫描发现 ${warningsCount} 项占位/告警。`
-        : `${warningsCount} honesty warning(s) remain.`,
+        ? `代码里有 ${warningsCount} 处“TODO”这类记号。`
+        : `${warningsCount} mark(s) like “TODO” left in the code.`,
     );
   }
   if (scopeDriftCount > 0) {
     blockers.push(
       isZh
-        ? `存在 ${scopeDriftCount} 个未纳入蓝图的计划外改动。`
-        : `${scopeDriftCount} out-of-scope file(s) need triage.`,
+        ? `有 ${scopeDriftCount} 个改过的文件不在计划里。`
+        : `${scopeDriftCount} changed file(s) are not in the plan.`,
     );
   }
 
-  const readyToDeliver =
-    totalNodes > 0 &&
-    acceptedCount === totalNodes &&
-    pendingDecisionCount === 0 &&
-    reworkCount === 0 &&
-    warningsCount === 0 &&
-    scopeDriftCount === 0;
+  const lostVerdicts = snapshot.lostVerdicts ?? [];
+  if (lostVerdicts.length > 0) {
+    const titles = lostVerdicts.map((item) => item.title).join(isZh ? "、" : ", ");
+    blockers.push(
+      isZh
+        ? `有 ${lostVerdicts.length} 条打回或驳回还没处理，但计划里已经找不到对应内容：${titles}。`
+        : `${lostVerdicts.length} send-back(s) or rejection(s) are unresolved but gone from the plan: ${titles}.`,
+    );
+  }
 
   return {
     branch: snapshot.git.branch,
     headSha: snapshot.git.headSha,
     baseRef: snapshot.git.baseRef,
     totalNodes,
-    acceptedCount,
+    doneCount,
     verifiedCount,
     verifiableCount,
     pendingDecisionCount,
@@ -266,8 +443,10 @@ export async function getDeliveryStatus(
     warningsCount,
     uncommittedFiles,
     aheadCommitCount,
-    readyToDeliver,
+    readyToDeliver: blockers.length === 0,
     blockers,
+    doubts,
+    examplesToRun: listToRun(examples).map(({ exampleId }) => exampleId),
     suggestedCommitMessage: buildSuggestedCommitMessage(cwd, snapshot, locale),
     deliverySummaryMarkdown: buildDeliverySummaryMarkdown(
       snapshot,
@@ -275,7 +454,7 @@ export async function getDeliveryStatus(
         branch: snapshot.git.branch,
         baseRef: snapshot.git.baseRef,
         aheadCommitCount,
-        acceptedCount,
+        doneCount,
         verifiedCount,
         verifiableCount,
         uncommittedFiles,
@@ -285,53 +464,44 @@ export async function getDeliveryStatus(
   };
 }
 
+export type CommitOutcome =
+  | { ok: true; commitSha: string; message: string }
+  /** `files`: all there are now, when some of them are not among those the owner saw. */
+  | { ok: false; code: "DELIVERY_FILES_CHANGED"; files: DeliveryFileChange[] }
+  | { ok: false; code: "NOTHING_TO_COMMIT" }
+  /** What git or a hook of the project said, if anything. */
+  | { ok: false; code: "COMMIT_FAILED"; detail: string };
+
 /**
- * Stage all workspace changes EXCLUDING `.planlens/` and create a local commit.
- * NEVER pushes or merges to main/remote.
+ * Commits all changes except the records of PlanLens, but nothing the owner has not seen: `seen` is
+ * missing for a page that is older than this. Never pushes or merges.
  */
 export async function commitLocalDelivery(
   cwd: string,
-  message: string,
-): Promise<{
-  ok: boolean;
-  commitSha?: string;
-  message?: string;
-  error?: string;
-}> {
-  const trimmed = message.trim();
-  if (!trimmed) {
-    return { ok: false, error: "Commit message must not be empty" };
-  }
-
+  text: string,
+  seen?: string[],
+): Promise<CommitOutcome> {
+  const message = redactSecrets(maskKnownSecrets(cwd, text)).trim();
   try {
-    try {
-      await execGit(cwd, ["add", "--all", "--", ".", ":!.planlens"]);
-    } catch {
-      await execGit(cwd, ["add", "-A"]);
-      try {
-        await execGit(cwd, ["reset", "-q", "--", ".planlens"]);
-      } catch {
-        // Ignore when .planlens is untracked/ignored or empty
-      }
+    const files = await listUncommitted(cwd);
+    if (files.length === 0) return { ok: false, code: "NOTHING_TO_COMMIT" };
+    const known = new Set(seen);
+    if (seen && files.some((file) => !known.has(file.path))) {
+      return { ok: false, code: "DELIVERY_FILES_CHANGED", files };
     }
-
-    const staged = (await execGit(cwd, ["diff", "--cached", "--name-only"]))
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !isPlanlensInternal(line));
-
-    if (staged.length === 0) {
-      return {
-        ok: false,
-        error: "No uncommitted workspace changes to commit (excluding .planlens/)",
-      };
-    }
-
-    await execGit(cwd, ["commit", "-m", trimmed]);
+    // What is staged as a whole is ready, and git does not find it when it was deleted.
+    const paths = files
+      .filter(({ status }) => status[1] !== " ")
+      .map((file) => `:(top,literal)${file.path}`);
+    const fromInput = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+    if (paths.length > 0) await execGit(cwd, ["add", "--all", ...fromInput], paths.join("\0"));
+    await execGit(cwd, ["reset", "-q", "--", ".planlens"]).catch(() => undefined);
+    await execGit(cwd, ["commit", "-m", message]);
     const commitSha = (await execGit(cwd, ["rev-parse", "HEAD"])).trim();
-    return { ok: true, commitSha, message: trimmed };
+    return { ok: true, commitSha, message };
   } catch (err: unknown) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return { ok: false, error: detail };
+    const { stderr = "", stdout = "" } = err as { stderr?: string; stdout?: string };
+    const detail = maskOutputTail(cwd, plain(stderr.trim() || stdout.trim()), MAX_SAID);
+    return { ok: false, code: "COMMIT_FAILED", detail };
   }
 }

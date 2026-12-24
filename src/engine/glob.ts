@@ -57,3 +57,21 @@ export function matchGlob(pattern: string, filePath: string): boolean {
   }
   return globToRegExp(normalizedPattern).test(normalizedPath);
 }
+
+/** `coversFile` with the patterns compiled once, for asking about many files. */
+export function matcherOf(patterns: string[]): (file: string) => boolean {
+  const globs = patterns.map(normalizePosix).filter(Boolean).map(globToRegExp);
+  const folders = patterns.map((pattern) => `${pattern.replace(/^\.\/|\/+$/g, "")}/`);
+  return (file) => {
+    const normalized = normalizePosix(file);
+    return (
+      globs.some((glob) => glob.test(normalized)) ||
+      folders.some((folder) => file.startsWith(folder))
+    );
+  };
+}
+
+/** Whether one of the patterns names this file, or a folder that holds it. */
+export function coversFile(patterns: string[], file: string): boolean {
+  return matcherOf(patterns)(file);
+}

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { startServer } from "../src/server/httpServer.js";
+import { startServer } from "./support/compiledServer.js";
 
 const tempDirs: string[] = [];
 const originalRegistry = process.env.PLANLENS_REGISTRY_PATH;
@@ -67,7 +67,7 @@ afterEach(() => {
     process.env.PLANLENS_REGISTRY_PATH = originalRegistry;
   }
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -100,7 +100,7 @@ describe("planlens v0.7 route-c fleet cockpit & single-tab proxy", () => {
       const betaEntry = fleetBody.fleet.find((f) => f.blueprintTitle === "Beta Service");
       expect(betaEntry).toBeDefined();
       expect(betaEntry!.totalNodes).toBe(1);
-      expect(betaEntry!.acceptedCount).toBe(0);
+      expect(betaEntry!.doneCount).toBe(0);
       expect(betaEntry!.attentionItems.map((i) => i.nodeId)).toEqual(["n-beta"]);
 
       // Proxy GET /api/state to Beta through Alpha
@@ -147,6 +147,39 @@ describe("planlens v0.7 route-c fleet cockpit & single-tab proxy", () => {
     } finally {
       await serverB.close();
       await serverA.close();
+    }
+  });
+
+  it("lets a read-only overview look at other projects, not change them", async () => {
+    const regDir = makeTempDir("planlens-v07-reg-");
+    process.env.PLANLENS_REGISTRY_PATH = path.join(regDir, "registry.json");
+    const dirA = makeTempDir("planlens-v07-a-");
+    const dirB = makeTempDir("planlens-v07-b-");
+    initRepo(dirA, "Alpha Service", "n-alpha", "Alpha Node");
+    initRepo(dirB, "Beta Service", "n-beta", "Beta Node");
+    const overview = await startServer({ cwd: dirA, port: 0, readonly: true });
+    const writable = await startServer({ cwd: dirB, port: 0 });
+
+    try {
+      const { fleet } = (await (await fetch(`${overview.url}/api/fleet`)).json()) as {
+        fleet: Array<{ workspaceId: string; blueprintTitle: string }>;
+      };
+      const { workspaceId } = fleet.find((item) => item.blueprintTitle === "Beta Service")!;
+      const send = (route: string, body?: object) =>
+        fetch(`${overview.url}/api/fleet/proxy/${encodeURIComponent(workspaceId)}${route}`, {
+          ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+          headers: { "Content-Type": "application/json" },
+        });
+
+      expect((await send("/api/rules", { action: "set", text: "Use SQLite" })).status).toBe(403);
+      expect((await send("/api/review", { decisions: [], generalNotes: "hi" })).status).toBe(403);
+      const table = await send("/api/rules");
+      expect(table.status).toBe(200);
+      expect(((await table.json()) as { rules: unknown[] }).rules).toEqual([]);
+      expect(existsSync(path.join(dirB, ".planlens", "review.json"))).toBe(false);
+    } finally {
+      await writable.close();
+      await overview.close();
     }
   });
 

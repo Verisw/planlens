@@ -156,6 +156,19 @@ describe("httpServer", () => {
     const updatedRes = await fetch(`${server.url}/api/state`);
     const updated = (await updatedRes.json()) as { overallStatus: string };
     expect(updated.overallStatus).toBe("changes_requested");
+
+    // A verdict can be taken back there as well.
+    const verdictAfter = async (changes: object) => {
+      const body = JSON.stringify({ decisions: [], ...changes });
+      const res = await fetch(`${server.url}/api/review`, { method: "POST", body });
+      const { nodes } = (await res.json()) as {
+        nodes: Array<{ id: string; humanSignoff?: { action: string } }>;
+      };
+      return nodes.find(({ id }) => id === "retry-policy")?.humanSignoff?.action;
+    };
+    const nodeId = "retry-policy";
+    expect(await verdictAfter({ nodeSignoffs: [{ nodeId, action: "accepted" }] })).toBe("accepted");
+    expect(await verdictAfter({ clearNodeSignoffs: [{ nodeId }] })).toBeUndefined();
     expect(existsSync(path.join(cwd, ".planlens", "review.json"))).toBe(false);
   });
 
@@ -235,6 +248,29 @@ describe("httpServer", () => {
       body: JSON.stringify({ nodeId: "core" }),
     });
     expect(evilOriginRes.status).toBe(403);
+
+    // Loaded by another website, which sends no Origin -> 403
+    const crossSiteRes = await rawHttpRequest({
+      port: realServer.port,
+      method: "GET",
+      path: "/api/state",
+      headers: { Host: `127.0.0.1:${realServer.port}`, "Sec-Fetch-Site": "cross-site" },
+    });
+    expect(crossSiteRes.status).toBe(403);
+
+    // A link on another website may still open the page itself
+    const linkRes = await rawHttpRequest({
+      port: realServer.port,
+      method: "GET",
+      path: "/",
+      headers: {
+        Host: `127.0.0.1:${realServer.port}`,
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Dest": "document",
+      },
+    });
+    expect(linkRes.status).not.toBe(403);
 
     // Non-localhost Host -> 403
     const evilHostRes = await rawHttpRequest({

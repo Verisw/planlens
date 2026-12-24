@@ -336,7 +336,7 @@ describe("parseMarkdownPlan", () => {
 ## Step 1: Schema Setup
 - Add retry count column in \`src/db/schema.ts\`
 - Update migration \`migrations/001_retry.sql\`
-- [ ] Keep column nullable for existing rows
+- [ ] Which name should the column have? (retries | attempts)
 
 ### Step 2: Retry Worker
 - Implement backoff in \`src/payments/retry.ts\`
@@ -359,14 +359,15 @@ describe("parseMarkdownPlan", () => {
     const [n1, n2, n3] = bp.nodes;
     expect(n1?.title).toBe("Step 1: Schema Setup");
     expect(n1?.expectedFiles).toEqual(["src/db/schema.ts", "migrations/001_retry.sql"]);
-    expect(n1?.assumptions).toHaveLength(1);
-    expect(n1?.assumptions?.[0]?.statement).toBe("Keep column nullable for existing rows");
+    expect(n1?.assumptions).toMatchObject([
+      { statement: "Which name should the column have?", options: ["retries", "attempts"] },
+    ]);
     expect(n1?.summary).toContain("Add retry count column");
 
     expect(n2?.title).toBe("Step 2: Retry Worker");
     expect(n2?.expectedFiles).toEqual(["src/payments/retry.ts", "test/retry.test.ts"]);
-    expect(n2?.assumptions).toHaveLength(1);
-    expect(n2?.assumptions?.[0]?.statement).toBe("Max 3 retry attempts");
+    // A box that offers nothing to choose from is a step, ticked or not.
+    expect(n2?.assumptions).toBeUndefined();
 
     expect(n3?.title).toBe("Step 3: Alerts");
     expect(n3?.expectedFiles).toEqual(["src/alerts/webhook.ts"]);
@@ -378,5 +379,35 @@ describe("parseMarkdownPlan", () => {
 
     // Output itself must pass validateBlueprint
     expect(() => validateBlueprint(bp)).not.toThrow();
+  });
+
+  it("leaves out finished tasks when only open ones are wanted, wherever their boxes are", () => {
+    const md = `# Login
+## Task 1: Send a code
+- [x] Write \`src/sms.ts\`
+- [X] Test it
+## Task 2: Page
+1. [x] Draw it
+2. [ ] Count visits
+## Task 3: Roll out
+### Steps
+- [x] Switch it on
+### Files
+- \`deploy.sh\`
+## Task 4: Roll back
+Go back to mail addresses.
+`;
+    const titles = (options = {}) => parseMarkdownPlan(md, options).nodes.map(({ title }) => title);
+    const all = ["Task 1: Send a code", "Task 2: Page", "Task 3: Roll out", "Task 4: Roll back"];
+    expect(titles()).toEqual(all);
+    expect(titles({ onlyOpen: true })).toEqual([all[1], all[3]]);
+    const { edges } = parseMarkdownPlan(md, { onlyOpen: true });
+    expect(edges).toEqual([{ from: "task-2-page", to: "task-4-roll-back" }]);
+
+    // Without numbered tasks every heading counts, together with what is below it.
+    const loose = "# Plan\n## Login\nBy phone.\n### Steps\n- [x] Page\n## Pay\n- [ ] Refund\n";
+    const { nodes } = parseMarkdownPlan(loose, { onlyOpen: true });
+    expect(nodes.map(({ title }) => title)).toEqual(["Pay"]);
+    expect(parseMarkdownPlan("# Done\n- [x] All\n", { onlyOpen: true }).nodes).toEqual([]);
   });
 });

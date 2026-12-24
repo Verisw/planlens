@@ -1,6 +1,10 @@
 /* planlens-ignore-file */
+import { listAttention } from "./attention.js";
+import { viewCards } from "./cards.js";
+import type { ExampleView } from "./exampleViews.js";
 import type { GitSnapshot } from "./gitInspector.js";
 import type { HonestyFinding } from "./honestyScanner.js";
+import type { OtherWork } from "./otherWork.js";
 import { reconcileState, type WorkbenchSnapshot } from "./reconciler.js";
 import {
   type Blueprint,
@@ -12,6 +16,7 @@ import {
   type ReviewFile,
   reconcileReviewDecisions,
 } from "./schema.js";
+import type { ProjectSnapshot } from "./workspace.js";
 
 const DEMO_BASE_TIME = "2026-12-19T19:40:00.000Z";
 const DEMO_EDIT_MS = Date.parse("2026-12-19T19:45:00.000Z");
@@ -34,10 +39,6 @@ const DEMO_BLUEPRINT: Blueprint = {
       title: "Retry Policy & Backoff",
       summary:
         "Classify retryable gateway errors (429, 502, 503, timeouts) and compute jittered exponential backoff delays.",
-      concreteExample: {
-        input: "{ status: 503, attempt: 2 }",
-        output: "{ retry: true, delayMs: 420 }",
-      },
       expectedFiles: ["src/payments/retryPolicy.ts", "test/payments/retryPolicy.test.ts"],
       verifyCmd: "npm test -- test/payments/retryPolicy.test.ts",
       assumptions: [
@@ -55,10 +56,6 @@ const DEMO_BLUEPRINT: Blueprint = {
       title: "Idempotency Key Store",
       summary:
         "Persist checkout attempt keys with a 24h TTL so retried charges return the original receipt instead of billing twice.",
-      concreteExample: {
-        input: 'reserve("ord_8812:attempt")',
-        output: '{ state: "acquired", key: "idem_9f2a" }',
-      },
       expectedFiles: ["src/payments/idempotencyStore.ts"],
       verifyCmd: "npm test -- test/payments/idempotencyStore.test.ts",
     },
@@ -67,10 +64,6 @@ const DEMO_BLUEPRINT: Blueprint = {
       title: "Payment Gateway Adapter",
       summary:
         "Attach Idempotency-Key header and AbortSignal timeout to outgoing gateway charge requests.",
-      concreteExample: {
-        input: 'charge({ amountCents: 4900, idempotencyKey: "idem_9f2a" })',
-        output: '{ chargeId: "ch_123", status: "succeeded" }',
-      },
       expectedFiles: ["src/payments/gatewayClient.ts", "test/payments/gatewayClient.test.ts"],
       verifyCmd: "npm test -- test/payments/gatewayClient.test.ts",
       assumptions: [
@@ -93,10 +86,6 @@ const DEMO_BLUEPRINT: Blueprint = {
       title: "Checkout Retry Controller",
       summary:
         "Orchestrate retry loop inside checkout submit endpoint and return 202 Accepted when retries are exhausted on pending charges.",
-      concreteExample: {
-        input: 'POST /api/checkout { cartId: "cart_44" }',
-        output: '200 OK { orderId: "ord_8812", attempts: 2 }',
-      },
       expectedFiles: ["src/checkout/retryController.ts"],
       verifyCmd: "npm test -- test/checkout/retryController.test.ts",
       assumptions: [
@@ -339,15 +328,126 @@ new file mode 100644
 `,
 };
 
-export function createDemoSnapshot(): WorkbenchSnapshot {
-  return reconcileState({
-    blueprint: structuredClone(DEMO_BLUEPRINT),
-    review: structuredClone(DEMO_REVIEW),
-    evidence: structuredClone(DEMO_EVIDENCE),
-    git: structuredClone(DEMO_GIT),
-    findings: structuredClone(DEMO_FINDINGS),
-    mode: { demo: true, readonly: false },
-  });
+type DemoExample = Pick<
+  ExampleView,
+  "title" | "check" | "state" | "result" | "caught" | "isConfirmed" | "about"
+>;
+
+/** An example of the demo project. Nothing runs it: what it showed is written down here. */
+function demoExample(number: number, paths: string[], example: DemoExample): ExampleView {
+  const isBroken = example.state === "failed";
+  return {
+    exampleId: `demo-example-${number}`,
+    label: `EX-00${number}`,
+    base: `demo000${number}`,
+    contentId: `demo-content-${number}`,
+    kind: "run" in example.check ? "command" : "http",
+    showsResult: true,
+    isRetired: false,
+    paths,
+    counts: true,
+    rules: [],
+    runsByItself: true,
+    isBroken,
+    ...(isBroken ? { advice: "fix" as const } : {}),
+    ...example,
+  };
+}
+
+const passed = (output: string) => ({
+  state: "passed" as const,
+  result: { at: DEMO_EVIDENCE_TIME, outcome: "passed" as const, output },
+});
+
+const RETRY_POLICY = { nodeId: "retry-policy", title: "Retry Policy & Backoff" };
+
+const DEMO_EXAMPLES: ExampleView[] = [
+  demoExample(1, ["src/payments/retryPolicy.ts"], {
+    title: "A busy gateway is tried again after a short wait",
+    check: { run: "npm run retry -- 503 2", expect: { equals: "retry after 400 ms" } },
+    about: RETRY_POLICY,
+    isConfirmed: true,
+    ...passed("retry after 400 ms"),
+  }),
+  demoExample(2, ["src/payments/idempotencyStore.ts"], {
+    title: "The same order is never charged twice",
+    check: { run: "npm run charge-twice -- ord_8812", expect: { equals: "charged once" } },
+    about: { nodeId: "idempotency-store", title: "Idempotency Key Store" },
+    isConfirmed: true,
+    state: "failed",
+    result: {
+      at: DEMO_EVIDENCE_TIME,
+      outcome: "failed",
+      output: "charged twice",
+      explanation: 'Line 1 should be "charged once" but is "charged twice".',
+    },
+  }),
+  demoExample(3, ["src/payments/retryPolicy.ts"], {
+    title: "A declined card is not tried again",
+    check: { run: "npm run retry -- 402 1", expect: { equals: "give up" } },
+    about: RETRY_POLICY,
+    isConfirmed: false,
+    ...passed("give up"),
+    caught: {
+      at: DEMO_REVIEW_TIME,
+      output: "retry after 200 ms",
+      explanation: 'Line 1 should be "give up" but is "retry after 200 ms".',
+    },
+  }),
+  demoExample(4, ["src/payments/gatewayClient.ts"], {
+    title: "A charge can be looked up",
+    check: {
+      serve: "npm run gateway:sandbox",
+      request: { method: "GET", path: "/charges/ch_123" },
+      expect: { json: { status: "succeeded" } },
+    },
+    about: { nodeId: "gateway-client", title: "Payment Gateway Adapter" },
+    isConfirmed: true,
+    ...passed('{"chargeId":"ch_123","status":"succeeded"}'),
+  }),
+];
+
+/** Nobody has recorded anything about the demo project besides its plan and its examples. */
+function complete(snapshot: WorkbenchSnapshot): ProjectSnapshot {
+  const known = { ...snapshot, rules: [], events: [], deadEnds: [] };
+  return { ...snapshot, attention: listAttention(known), cards: viewCards(known, []) };
+}
+
+/** What goes on in the demo, as if two agents were at it. */
+export function createDemoWork(locale: "zh" | "en"): OtherWork[] {
+  const say = (zh: string, en: string) => (locale === "zh" ? zh : en);
+  const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
+  return [
+    {
+      name: "fix/double-charge",
+      task: say("修同一笔订单会扣两次款", "Stop charging the same order twice"),
+      isRunning: true,
+      openFiles: 2,
+      at: minutesAgo(1),
+      nodeIds: ["idempotency-store", "checkout-controller"],
+    },
+    {
+      name: "feat/gateway-timeout",
+      title: say("超时后取消请求", "Cancel a request that takes too long"),
+      earlier: [say("给每次扣款加上编号", "Give every charge a key")],
+      at: minutesAgo(26),
+      nodeIds: ["gateway-client"],
+    },
+  ];
+}
+
+export function createDemoSnapshot(): ProjectSnapshot {
+  return complete(
+    reconcileState({
+      blueprint: structuredClone(DEMO_BLUEPRINT),
+      review: structuredClone(DEMO_REVIEW),
+      evidence: structuredClone(DEMO_EVIDENCE),
+      git: structuredClone(DEMO_GIT),
+      findings: structuredClone(DEMO_FINDINGS),
+      examples: structuredClone(DEMO_EXAMPLES),
+      mode: { demo: true, readonly: false },
+    }),
+  );
 }
 
 export function getDemoDiff(filePath: string): string {
@@ -360,7 +460,7 @@ export function applyDemoReview(
   incoming: ReviewDecision[],
   generalNotes: string,
   incomingSignoffs?: NodeSignoff[],
-): WorkbenchSnapshot {
+): ProjectSnapshot {
   const mergedById = new Map<string, ReviewDecision>();
   for (const decision of current.review?.decisions ?? []) {
     mergedById.set(decision.assumptionId, decision);
@@ -413,12 +513,15 @@ export function applyDemoReview(
     }
   }
 
-  return reconcileState({
-    blueprint: current.blueprint,
-    review: nextReview,
-    evidence: { runs },
-    git: current.git,
-    findings,
-    mode: { ...current.mode },
-  });
+  return complete(
+    reconcileState({
+      blueprint: current.blueprint,
+      review: nextReview,
+      evidence: { runs },
+      git: current.git,
+      findings,
+      examples: current.examples,
+      mode: { ...current.mode },
+    }),
+  );
 }

@@ -1,8 +1,15 @@
 import type React from "react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listNames } from "../../../src/engine/standing.js";
+import { useDialogFocus } from "../dialogFocus";
+import { UnsavedPrompt, useLeaveGuard, useUnsaved } from "../drafts";
+import { changeExamples } from "../exampleChanges";
 import { type Locale, MESSAGES } from "../i18n";
+import { ask, reasonOf, ServiceError } from "../service";
+import { fill } from "../statusLines";
 import type { DeliveryStatus } from "../types";
 import { AlertTriangleIcon, CheckIcon, CopyIcon, PlayIcon, RefreshIcon, XIcon } from "./Icons";
+import { SMALL_BUTTON } from "./JournalPanel";
 
 export interface DeliveryModalProps {
   open: boolean;
@@ -30,55 +37,72 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
+  /** The message as it was filled in, to tell it apart from one the owner rewrote. */
+  const [suggestedMessage, setSuggestedMessage] = useState("");
+  const wasOpen = useRef(false);
+  const dialog = useDialogFocus<HTMLDivElement>(open);
   const [committing, setCommitting] = useState(false);
   const [verifyingAll, setVerifyingAll] = useState(false);
   const [confirmVerifyAll, setConfirmVerifyAll] = useState(false);
-  const [verifySummary, setVerifySummary] = useState<string | null>(null);
+  const [checked, setChecked] = useState<{ ran: number; failed: number } | null>(null);
   const [rebasing, setRebasing] = useState(false);
+  const [isRunningExamples, setIsRunningExamples] = useState(false);
+  /** Why the first click did not commit. The next one does it anyway. */
+  const [doubts, setDoubts] = useState<string[] | null>(null);
+  /** What has changed since the owner looked at the list. */
+  const [newFiles, setNewFiles] = useState<string[]>([]);
+  const [keptBase, setKeptBase] = useState<string | null>(null);
 
   const loadStatus = useCallback(
     async (prefillMessage = false) => {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`${apiBase}/api/delivery/status?lang=${locale}`, {
-          cache: "no-store",
-        });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(body?.error ?? `HTTP ${res.status}`);
-        }
-        const data = (await res.json()) as DeliveryStatus;
+        const data = await ask<DeliveryStatus>({ apiBase, locale }, "/api/delivery/status");
         setStatus(data);
+        setDoubts(null);
+        setNewFiles([]);
         if (prefillMessage) {
           setCommitMessage(data.suggestedCommitMessage);
+          setSuggestedMessage(data.suggestedCommitMessage);
         }
       } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : t.unknownError);
+        setError(reasonOf(err));
       } finally {
         setLoading(false);
       }
     },
-    [apiBase, locale, t.unknownError],
+    [apiBase, locale],
   );
 
   useEffect(() => {
+    // Switching language reads again but keeps what the owner wrote.
+    const justOpened = open && !wasOpen.current;
+    wasOpen.current = open;
     if (!open) return;
-    setConfirmVerifyAll(false);
-    setVerifySummary(null);
-    void loadStatus(true);
+    if (justOpened) {
+      setConfirmVerifyAll(false);
+      setChecked(null);
+      setKeptBase(null);
+    }
+    void loadStatus(justOpened);
   }, [open, loadStatus]);
+
+  const dirty = open && commitMessage !== suggestedMessage;
+  useUnsaved(dirty);
+  const leaving = useLeaveGuard(() => dirty);
+  const requestClose = () => leaving.guard(onClose);
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") requestCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -89,56 +113,52 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
     setConfirmVerifyAll(false);
     setVerifyingAll(true);
     setError(null);
-    setVerifySummary(null);
+    setChecked(null);
     try {
-      const res = await fetch(`${apiBase}/api/verify/all`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ onlyUnverified: false }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as {
-        ranCount: number;
-        passedCount: number;
-        failedCount: number;
-      };
-      setVerifySummary(
-        `${t.deliveryVerifyAllDonePrefix} ${data.passedCount}/${data.ranCount} pass${data.failedCount > 0 ? `, ${data.failedCount} fail` : ""}`,
+      const data = await ask<{ ranCount: number; failedCount: number }>(
+        { apiBase, locale },
+        "/api/verify/all",
+        {},
       );
+      setChecked({ ran: data.ranCount, failed: data.failedCount });
       onRefreshState();
       await loadStatus(false);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
+      setError(`${t.checkNotRun}${reasonOf(err)}`);
     } finally {
       setVerifyingAll(false);
     }
   };
 
+  const handleRunExamples = async (ids: string[]) => {
+    setIsRunningExamples(true);
+    setError(null);
+    const { refusal } = await changeExamples({ apiBase, locale }, { action: "run", ids });
+    setIsRunningExamples(false);
+    onRefreshState();
+    await loadStatus(false);
+    if (refusal) setError(refusal.text);
+  };
+
   const handleCommitLocal = async () => {
-    if (!canWrite || committing || !commitMessage.trim()) return;
+    if (!canWrite || !status || committing || !commitMessage.trim()) return;
+    const seen = status.uncommittedFiles.map(({ path }) => path);
     setCommitting(true);
     setError(null);
+    setNewFiles([]);
     try {
-      const res = await fetch(`${apiBase}/api/delivery/commit`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: commitMessage.trim(), locale }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as {
+      const data = await ask<{
         commitSha: string;
         delivery?: DeliveryStatus;
-      };
+        keptBase?: string;
+      }>({ apiBase, locale }, "/api/delivery/commit", {
+        message: commitMessage.trim(),
+        files: seen,
+        locale,
+        anyway: doubts !== null,
+      });
+      setDoubts(null);
+      setKeptBase(data.keptBase ?? null);
       onToast("success", `${t.deliveryCommitToastOk} ${data.commitSha.slice(0, 7)}`);
       if (data.delivery) {
         setStatus(data.delivery);
@@ -147,7 +167,12 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
       }
       onRefreshState();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
+      const { doubts: found, files } = err instanceof ServiceError ? err.answer : {};
+      if (found) setDoubts(found);
+      else if (files) {
+        setStatus({ ...status, uncommittedFiles: files });
+        setNewFiles(files.map(({ path }) => path).filter((path) => !seen.includes(path)));
+      } else setError(reasonOf(err));
     } finally {
       setCommitting(false);
     }
@@ -166,41 +191,28 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
     setRebasing(true);
     setError(null);
     try {
-      const res = await fetch(`${apiBase}/api/scope/rebase`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
+      await ask({ apiBase, locale }, "/api/scope/rebase", {});
       onToast("success", t.deliveryNextRoundToastOk);
       onRefreshState();
       await loadStatus(false);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
+      setError(reasonOf(err));
     } finally {
       setRebasing(false);
     }
   };
 
-  const blockersTotal = status
-    ? status.pendingDecisionCount +
-      status.reworkCount +
-      status.scopeDriftCount +
-      status.warningsCount
-    : 0;
+  const blockersTotal = status?.blockers.length ?? 0;
 
   return (
     <div
-      className="motion-backdrop fixed inset-0 z-50 flex items-center justify-center bg-[var(--pl-backdrop)] p-4 backdrop-blur-sm"
+      ref={dialog}
+      tabIndex={-1}
+      className="motion-backdrop fixed inset-0 z-50 flex items-center justify-center bg-[var(--pl-backdrop)] p-4 backdrop-blur-sm focus:outline-none"
       role="dialog"
       aria-modal="true"
       aria-labelledby="delivery-modal-title"
-      onClick={onClose}
+      onClick={requestClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -233,8 +245,8 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label={t.cancel}
+            onClick={requestClose}
+            aria-label={t.homeClosePanel}
             className="motion-surface rounded-lg p-1.5 text-[var(--pl-text-muted)] hover:bg-[var(--pl-surface-hover)] hover:text-[var(--pl-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
           >
             <XIcon className="h-4 w-4" />
@@ -243,7 +255,7 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
 
         <div className="workbench-scroll max-h-[76vh] space-y-4 overflow-y-auto px-6 py-4">
           {error && (
-            <div className="caption-4 rounded-lg border border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] px-3 py-2 text-[var(--pl-badge-danger-text)]">
+            <div className="caption-4 rounded-lg border border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] px-3 py-2 break-words whitespace-pre-line text-[var(--pl-badge-danger-text)]">
               {error}
             </div>
           )}
@@ -262,23 +274,23 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                     {t.deliveryChecklistTitle}
                   </h3>
                   <span className="caption-5 font-mono text-[var(--pl-text-faint)]">
-                    {status.branch || "(detached)"} · {status.headSha.slice(0, 7)}
+                    {status.branch || t.detachedHead}
                   </span>
                 </div>
 
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div className="flex items-center justify-between rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-3 py-2">
                     <span className="caption-5 text-[var(--pl-text-secondary)]">
-                      {t.deliveryCheckAccepted}
+                      {t.deliveryCheckDone}
                     </span>
                     <span
                       className={`caption-4 font-mono font-medium tabular-nums ${
-                        status.totalNodes > 0 && status.acceptedCount === status.totalNodes
+                        status.totalNodes > 0 && status.doneCount === status.totalNodes
                           ? "text-[var(--pl-badge-success-text)]"
                           : "text-[var(--pl-badge-warn-text)]"
                       }`}
                     >
-                      {status.acceptedCount}/{status.totalNodes}
+                      {status.doneCount}/{status.totalNodes}
                     </span>
                   </div>
 
@@ -335,6 +347,16 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                     ))}
                   </ul>
                 )}
+                {canWrite && status.examplesToRun && status.examplesToRun.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isRunningExamples}
+                    onClick={() => void handleRunExamples(status.examplesToRun ?? [])}
+                    className={`${SMALL_BUTTON} mt-2`}
+                  >
+                    {isRunningExamples ? t.exRunning : t.deliveryRunExamplesBtn}
+                  </button>
+                )}
 
                 {canWrite && status.verifiableCount > 0 && (
                   <div className="mt-3 border-t border-[var(--pl-border)] pt-3">
@@ -352,20 +374,28 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                             <PlayIcon className="h-3.5 w-3.5" />
                           )}
                           {verifyingAll
-                            ? t.deliveryVerifyAllRunningBtn
+                            ? t.exRunning
                             : `${t.deliveryVerifyAllBtn} (${status.verifiableCount})`}
                         </button>
-                        {verifySummary && (
-                          <span className="caption-4 text-[var(--pl-badge-success-text)]">
-                            {verifySummary}
+                        {checked && (
+                          <span
+                            className={`caption-4 ${
+                              checked.failed > 0
+                                ? "text-[var(--pl-badge-danger-text)]"
+                                : "text-[var(--pl-badge-success-text)]"
+                            }`}
+                          >
+                            {fill(checked.failed > 0 ? t.rerunFailed : t.rerunPassed, {
+                              all: checked.ran,
+                              n: checked.failed,
+                            })}
                           </span>
                         )}
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] px-3 py-2">
                         <span className="caption-4 text-[var(--pl-badge-warn-text)]">
-                          {t.deliveryVerifyAllConfirmPrefix} {status.verifiableCount}{" "}
-                          {t.deliveryVerifyAllConfirmSuffix}
+                          {fill(t.rerunAsk, { n: status.verifiableCount })}
                         </span>
                         <div className="flex items-center gap-1.5">
                           <button
@@ -380,7 +410,7 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                             onClick={() => void handleRunVerifyAll()}
                             className="caption-4 rounded-lg border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-2.5 py-1 font-medium text-[var(--pl-cta-text)]"
                           >
-                            {t.deliveryVerifyAllBtn}
+                            {t.rerunStart}
                           </button>
                         </div>
                       </div>
@@ -404,6 +434,11 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                   {status.uncommittedFiles.length === 0 ? (
                     <p className="caption-5 rounded-lg border border-[var(--pl-border-subtle)] bg-[var(--pl-surface-elevated)] px-3 py-2.5 text-[var(--pl-text-secondary)]">
                       {t.deliveryCommitCleanNote}
+                      {keptBase && (
+                        <span className="mt-1 block">
+                          {fill(t.deliveryKeptBase, { why: keptBase })}
+                        </span>
+                      )}
                     </p>
                   ) : (
                     <div className="space-y-3">
@@ -411,10 +446,9 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                         {status.uncommittedFiles.slice(0, 8).map((f) => (
                           <span
                             key={f.path}
-                            className="caption-5 inline-flex items-center gap-1 rounded-md border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2 py-0.5 font-mono text-[var(--pl-text-primary)]"
+                            className="caption-5 rounded-md border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2 py-0.5 font-mono break-all text-[var(--pl-text-primary)]"
                           >
-                            <span className="text-[var(--pl-text-faint)]">{f.status}</span>
-                            <span>{f.path}</span>
+                            {f.path}
                           </span>
                         ))}
                         {status.uncommittedFiles.length > 8 && (
@@ -424,17 +458,40 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                         )}
                       </div>
 
-                      <div>
-                        <label className="caption-4 mb-1 block text-[var(--pl-text-secondary)]">
-                          {t.deliveryCommitMessageLabel}
-                        </label>
+                      <label className="caption-4 block space-y-1 text-[var(--pl-text-secondary)]">
+                        <span className="block">{t.deliveryCommitMessageLabel}</span>
                         <textarea
                           rows={4}
                           value={commitMessage}
                           onChange={(e) => setCommitMessage(e.target.value)}
                           className="workbench-scroll w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 font-mono text-xs text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none"
                         />
-                      </div>
+                      </label>
+
+                      {doubts && (
+                        <div
+                          role="alert"
+                          className="caption-5 space-y-1 rounded-lg border border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] px-3 py-2 text-[var(--pl-badge-warn-text)]"
+                        >
+                          <p>{t.deliveryDoubtsTitle}</p>
+                          {doubts.map((doubt) => (
+                            <p key={doubt} className="break-words">
+                              {doubt}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+
+                      {newFiles.length > 0 && (
+                        <p
+                          role="alert"
+                          className="caption-5 rounded-lg border border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] px-3 py-2 break-words text-[var(--pl-badge-warn-text)]"
+                        >
+                          {fill(t.deliveryNewFiles, {
+                            names: listNames(newFiles, locale === "zh"),
+                          })}
+                        </p>
+                      )}
 
                       <div className="flex justify-end">
                         <button
@@ -448,7 +505,11 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
                           ) : (
                             <CheckIcon className="h-3.5 w-3.5" />
                           )}
-                          {committing ? t.deliveryCommitSubmittingBtn : t.deliveryCommitSubmitBtn}
+                          {committing
+                            ? t.deliveryCommitSubmittingBtn
+                            : doubts
+                              ? t.deliveryCommitAnywayBtn
+                              : t.deliveryCommitSubmitBtn}
                         </button>
                       </div>
                     </div>
@@ -488,13 +549,14 @@ export const DeliveryModal: React.FC<DeliveryModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             className="motion-surface button-xsm rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-3 py-1.5 text-[var(--pl-text-secondary)] hover:text-[var(--pl-text-primary)]"
           >
             {t.done}
           </button>
         </div>
       </div>
+      {leaving.asking && <UnsavedPrompt t={t} onKeep={leaving.keep} onDiscard={leaving.discard} />}
     </div>
   );
 };

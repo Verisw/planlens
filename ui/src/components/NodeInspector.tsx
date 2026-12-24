@@ -1,51 +1,68 @@
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
+import { describeDispatch, requestOutcome } from "../dispatchOutcome";
+import { changeExamples } from "../exampleChanges";
+import {
+  type ExampleChoice,
+  isTicked,
+  listWaiting,
+  type OwnChange,
+  splitExamples,
+} from "../examples";
 import {
   getDemoAssumptionStatement,
   getDemoNodeSummary,
   getDemoNodeTitle,
   getDemoOptionLabel,
   getFileStatusLabel,
-  getHumanStateLabel,
   getRiskLabel,
   type Locale,
   MESSAGES,
+  type Messages,
 } from "../i18n";
+import { presetRunner, rememberRunner } from "../runners";
+import { addressOf, ask, reasonOf, ServiceError, type Target } from "../service";
+import { checksOf, type DraftedNode, describeNode } from "../statusLines";
 import {
   type AssumptionState,
   type BlueprintEdge,
   type ChangedFileInfo,
   type DiffResponse,
+  type DispatchOutcome,
+  type ExampleView,
   formatDuration,
   formatTimestamp,
-  HUMAN_STATE_META,
-  type HumanNodeState,
-  loadPreferredRunnerId,
+  isFinished,
+  isNoteOnce,
+  isReworkSettled,
   loadPreferredRunnerModel,
   type NodeOriginKind,
   type NodeSignoff,
+  type NodeSignoffAction,
   type NodeTimelineEvent,
+  noteScopeAfterEdit,
   type OptionImpact,
+  type OtherWork,
   type ReconciledNode,
+  type RequirementRequest,
   type ReviewAction,
   type ReviewDecision,
   type ReworkDetail,
   type RiskLevel,
   type RunnerInfo,
-  savePreferredRunnerId,
+  type RunnersResponse,
   savePreferredRunnerModel,
-  type TryItResponse,
-  type TryItSpec,
 } from "../types";
+import { ExampleCard } from "./ExampleCard";
+import { ExampleState, Printed } from "./ExampleParts";
+import { ExamplesSection } from "./ExamplesSection";
 import {
   AlertTriangleIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ClockIcon,
-  CopyIcon,
   FileCodeIcon,
-  LayersIcon,
   PlayIcon,
   RefreshIcon,
   ShieldAlertIcon,
@@ -53,19 +70,28 @@ import {
   TerminalIcon,
   XIcon,
 } from "./Icons";
+import { SMALL_BUTTON } from "./JournalPanel";
+import { WorkList } from "./OtherWork";
+import { RuleViolations } from "./RuleViolations";
+import { nameRunner, RunnerNote } from "./RunnerNote";
+import { LookSteps, StatusLines } from "./StatusLines";
 
 interface NodeInspectorProps {
   node: ReconciledNode | null;
-  effectiveHumanState?: HumanNodeState;
-  effectiveReworkDetails?: ReworkDetail[];
+  /** The same one as what is not saved yet will leave it. */
+  draft?: DraftedNode;
+  /** False as long as there is nothing to accept or to send back. */
+  hasBegun: boolean;
   priorReviewDecisions: ReviewDecision[];
   draftDecisions: Record<string, ReviewDecision>;
   onUpdateDecision: (decision: ReviewDecision) => void;
-  draftSignoffs: Record<string, NodeSignoff>;
-  clearedSignoffNodeIds?: Set<string>;
-  onUpdateSignoff: (signoff: NodeSignoff | null, nodeId: string) => void;
+  /** Sets the verdict that is not saved yet. Null takes back the saved one, undefined drops it. */
+  onUpdateSignoff: (nodeId: string, signoff?: NodeSignoff | null) => void;
   onHoverImpactNodeIds: (nodeIds: string[]) => void;
   allNodeTitlesById: Record<string, string>;
+  /** What is in work on it, and the plan that names the other parts it changes. */
+  work?: OtherWork[];
+  nodes?: ReconciledNode[];
   edges?: BlueprintEdge[];
   blueprintGoal?: string;
   onSelectNode: (nodeId: string) => void;
@@ -78,11 +104,30 @@ interface NodeInspectorProps {
   onChangeGeneralNotes: (value: string) => void;
   onNextAttention?: () => void;
   onCopyPrompt?: () => void;
-  onDispatched?: (msg: string) => void;
+  copyLabel: string;
+  onDispatched?: (outcome: DispatchOutcome) => void;
+  /** Accepts this milestone or sends it back, as a verdict that is not saved yet. */
+  onChooseVerdict: (action: NodeSignoffAction) => void;
+  /** Unsent extra instruction for this milestone. */
+  dispatchExtra: string;
+  onChangeDispatchExtra: (nodeId: string, text: string) => void;
+  /** Opened to send it out to an AI. */
+  startsSending?: boolean;
+  /** Saves what is not saved of this milestone; false when that did not work. */
+  onSaveNodeDrafts: (nodeId: string) => Promise<boolean>;
+  /** All of the project. */
+  examples: ExampleView[];
+  /** Which of the waiting examples accepting this milestone confirms. */
+  exampleChoice?: ExampleChoice;
+  onTickExample: (example: ExampleView, isOn: boolean) => void;
+  onExamplesChanged: (own?: OwnChange) => void;
+  onToast: (kind: "success" | "error", text: string) => void;
   onFocusOrca?: () => void;
   onCloseTerminal?: (nodeId: string, requestId?: string) => Promise<void> | void;
   onOpenDelivery?: () => void;
-  allNodesAccepted?: boolean;
+  isAllDone?: boolean;
+  /** Its rules and dead ends, where the page has them. */
+  attached?: React.ReactNode;
   apiBase?: string;
   locale: Locale;
   isDemo: boolean;
@@ -264,16 +309,7 @@ const InlineDiffPanel: React.FC<{
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetch(`${apiBase}/api/diff?file=${encodeURIComponent(filePath)}`)
-      .then(async (res) => {
-        if (!res.ok) {
-          const payload = (await res.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          throw new Error(payload?.error ?? `HTTP ${res.status}`);
-        }
-        return (await res.json()) as DiffResponse;
-      })
+    ask<DiffResponse>({ apiBase, locale }, `/api/diff?file=${encodeURIComponent(filePath)}`)
       .then((data) => {
         if (!cancelled) {
           setDiff(data.diff);
@@ -282,7 +318,7 @@ const InlineDiffPanel: React.FC<{
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : t.toastDiffLoadFailed);
+          setError(reasonOf(err));
           setLoading(false);
         }
       });
@@ -290,7 +326,7 @@ const InlineDiffPanel: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [filePath, apiBase, t.toastDiffLoadFailed]);
+  }, [filePath, apiBase, locale]);
 
   if (loading) {
     return (
@@ -314,6 +350,63 @@ const InlineDiffPanel: React.FC<{
     </div>
   );
 };
+
+/** Changed files, one line each. Opening one shows what changed. */
+export function ChangedFiles(props: { files: ChangedFileInfo[]; apiBase: string; locale: Locale }) {
+  const { files, apiBase, locale } = props;
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (path: string) =>
+    setOpened((paths) =>
+      paths.has(path)
+        ? new Set([...paths].filter((other) => other !== path))
+        : new Set([...paths, path]),
+    );
+  return (
+    <div className="flex flex-col gap-1.5">
+      {files.map((file) => {
+        const isExpanded = opened.has(file.path);
+        const pill = getFileStatusPill(file.status, locale);
+        return (
+          <div
+            key={file.path}
+            className="overflow-hidden rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)]"
+          >
+            <button
+              type="button"
+              aria-expanded={isExpanded}
+              onClick={() => toggle(file.path)}
+              className="motion-surface caption-5 flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--pl-surface-hover)]"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                {isExpanded ? (
+                  <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-[var(--pl-text-muted)]" />
+                ) : (
+                  <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--pl-text-muted)]" />
+                )}
+                <span className="truncate font-mono text-[var(--pl-text-primary)]">
+                  {file.path}
+                </span>
+              </span>
+              <span className="flex shrink-0 items-center gap-2">
+                <span className={`caption-4 rounded-full border px-2 py-0 ${pill.className}`}>
+                  {pill.label}
+                </span>
+                <span className="font-mono tabular-nums">
+                  <span className="text-[var(--pl-badge-success-text)]">+{file.additions}</span>
+                  <span className="text-[var(--pl-text-faint)]">/</span>
+                  <span className="text-[var(--pl-badge-danger-text)]">-{file.deletions}</span>
+                </span>
+              </span>
+            </button>
+            {isExpanded && (
+              <InlineDiffPanel filePath={file.path} apiBase={apiBase} locale={locale} />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 interface AssumptionCardProps {
   nodeId: string;
@@ -781,19 +874,28 @@ const AssumptionCard: React.FC<AssumptionCardProps> = ({
   );
 };
 
-function formatReworkDetailText(detail: ReworkDetail, locale: Locale): string {
+function formatReworkDetailText(
+  detail: ReworkDetail,
+  { assumptionStates }: ReconciledNode,
+  isDemo: boolean,
+  locale: Locale,
+): string {
   const t = MESSAGES[locale];
   const noteText = detail.note?.trim();
   const sep = locale === "zh" ? "：" : ": ";
+  const { assumptionId: id = "" } = detail;
+  const statement = assumptionStates.find((asked) => asked.id === id)?.statement ?? id;
+  const asked = getDemoAssumptionStatement(id, statement, isDemo, locale);
+  const question = locale === "zh" ? `「${asked}」` : ` “${asked}”`;
   switch (detail.kind) {
     case "signoff":
       return noteText
         ? `${t.reworkDetailSignoffPrefix}${sep}${noteText}`
         : t.reworkDetailSignoffEmpty;
     case "override":
-      return `${t.reworkDetailOverridePrefix} "${detail.assumptionId ?? ""}"${detail.selectedOption ? ` -> ${detail.selectedOption}` : ""}${noteText ? `${sep}${noteText}` : ""}`;
+      return `${t.reworkDetailOverridePrefix}${question}${detail.selectedOption ? ` → ${detail.selectedOption}` : ""}${noteText ? `${sep}${noteText}` : ""}`;
     case "reject":
-      return `${t.reworkDetailRejectPrefix} "${detail.assumptionId ?? ""}"${noteText ? `${sep}${noteText}` : ""}`;
+      return `${t.reworkDetailRejectPrefix}${question}${noteText ? `${sep}${noteText}` : ""}`;
     case "upstream":
       return locale === "zh"
         ? `${t.reworkDetailUpstreamPrefix}${detail.sourceNodeTitle}${t.reworkDetailUpstreamSuffix}${noteText ? `${sep}${noteText}` : ""}`
@@ -801,210 +903,49 @@ function formatReworkDetailText(detail: ReworkDetail, locale: Locale): string {
   }
 }
 
+const QUIET_BUTTON =
+  "motion-surface caption-4 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] px-2.5 py-2 text-[var(--pl-text-muted)] hover:text-[var(--pl-text-primary)] active:scale-[0.98]";
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 
-const TryItSandbox: React.FC<{
-  nodeId: string;
-  spec: TryItSpec;
-  disabled: boolean;
-  apiBase?: string;
-  locale: Locale;
-}> = ({ nodeId, spec, disabled, apiBase = "", locale }) => {
-  const t = MESSAGES[locale];
-  const [input, setInput] = useState(spec.presets?.[0]?.input ?? "");
-  const [activeHint, setActiveHint] = useState<string | undefined>(spec.presets?.[0]?.expectedHint);
-  const [running, setRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<TryItResponse | null>(null);
-  const [copiedOutput, setCopiedOutput] = useState(false);
-
-  useEffect(() => {
-    setInput(spec.presets?.[0]?.input ?? "");
-    setActiveHint(spec.presets?.[0]?.expectedHint);
-    setError(null);
-    setResult(null);
-    setCopiedOutput(false);
-  }, [nodeId, spec, apiBase]);
-
-  const handleRun = async () => {
-    if (disabled || running) return;
-    setRunning(true);
-    setError(null);
-    setCopiedOutput(false);
-    try {
-      const res = await fetch(`${apiBase}/api/try-it`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nodeId, input }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as TryItResponse;
-      setResult(data);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  const handleCopyOutput = async () => {
-    if (!result) return;
-    const text = result.stdout.trim().length > 0 ? result.stdout : result.stderr;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedOutput(true);
-      window.setTimeout(() => setCopiedOutput(false), 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
-  };
-
+/** What older plans said about a milestone before there were examples. Nobody checked it. */
+function OldRecords({ node, target, t }: { node: ReconciledNode; target: Target; t: Messages }) {
+  const { concreteExample, tryIt, behaviorProofs = [] } = node;
+  if (!concreteExample && !tryIt && behaviorProofs.length === 0) return null;
   return (
-    <section className="studio-card overflow-hidden rounded-2xl">
-      {/* Console window chrome header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--pl-border)] bg-[var(--pl-surface)] px-4 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex shrink-0 items-center gap-1.5" aria-hidden="true">
-            <span className="h-2 w-2 rounded-full bg-[var(--pl-border-strong)]" />
-            <span className="h-2 w-2 rounded-full bg-[var(--pl-border-strong)]" />
-            <span className="h-2 w-2 rounded-full bg-[var(--pl-border-strong)]" />
+    <details>
+      <summary className="caption-3 cursor-pointer text-[var(--pl-text-secondary)]">
+        {t.oldRecordsTitle}
+      </summary>
+      <div className="mt-2 space-y-2">
+        {concreteExample && (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <Printed label={t.inputBefore} text={concreteExample.input} />
+            <Printed label={t.outputAfter} text={concreteExample.output} />
           </div>
-          <h3 className="title-4 inline-flex min-w-0 items-center gap-1.5 truncate font-semibold text-[var(--pl-text-primary)]">
-            <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-[var(--pl-accent)]" />
-            <span className="truncate">{spec.label || t.tryItTitle}</span>
-          </h3>
-        </div>
-        <button
-          type="button"
-          disabled={disabled || running}
-          title={disabled ? t.tryItDisabledHint : undefined}
-          onClick={() => void handleRun()}
-          className="motion-surface button-xsm inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-3 py-1.5 text-[var(--pl-cta-text)] shadow-[var(--pl-shadow-card)] hover:bg-[var(--pl-cta-hover)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {running ? (
-            <RefreshIcon className="h-3.5 w-3.5 animate-spin" />
+        )}
+        {tryIt && <Printed label={`${t.oldTryIt} · ${tryIt.label}`} text={tryIt.cmd} />}
+        {tryIt?.presets?.map((preset) => (
+          <Printed key={preset.label} label={preset.label} text={preset.input} />
+        ))}
+        {behaviorProofs.map(({ label, kind, source, after }) =>
+          kind === "preview" && source && IMAGE_EXT_RE.test(source) ? (
+            <figure key={label}>
+              <figcaption className="caption-5 text-[var(--pl-text-faint)]">{label}</figcaption>
+              <img
+                src={addressOf(target, `/api/artifact?path=${encodeURIComponent(source)}`)}
+                alt={label}
+                className="mt-1 max-h-72 w-full rounded-lg border border-[var(--pl-border)] object-contain"
+                loading="lazy"
+              />
+            </figure>
           ) : (
-            <PlayIcon className="h-3.5 w-3.5" />
-          )}
-          {running ? t.tryItRunningBtn : t.tryItRunBtn}
-        </button>
-      </div>
-
-      <div className="space-y-3 p-4">
-        {spec.description && (
-          <p className="caption-5 text-[var(--pl-text-muted)]">{spec.description}</p>
-        )}
-
-        {spec.presets && spec.presets.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="caption-4 text-[var(--pl-text-faint)]">{t.tryItPresetsLabel}:</span>
-            {spec.presets.map((preset) => {
-              const active = input === preset.input;
-              return (
-                <button
-                  key={preset.label}
-                  type="button"
-                  onClick={() => {
-                    setInput(preset.input);
-                    setActiveHint(preset.expectedHint);
-                  }}
-                  className={`motion-surface caption-4 rounded-full border px-2.5 py-1 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
-                    active
-                      ? "border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] text-[var(--pl-cta-text)]"
-                      : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-secondary)] hover:border-[var(--pl-border-strong)] hover:text-[var(--pl-text-primary)]"
-                  }`}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {activeHint && (
-          <div className="caption-5 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] px-3 py-2 text-[var(--pl-text-secondary)]">
-            <span className="font-semibold text-[var(--pl-text-primary)]">
-              {t.tryItExpectedHintPrefix}
-            </span>{" "}
-            {activeHint}
-          </div>
-        )}
-
-        <div>
-          <label className="caption-4 mb-1 block text-[var(--pl-text-faint)]">
-            {t.tryItInputLabel}
-          </label>
-          <textarea
-            rows={4}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder={spec.inputPlaceholder}
-            className="workbench-scroll w-full resize-y rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 font-mono text-xs text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
-          />
-        </div>
-
-        {error && (
-          <div className="caption-4 rounded-lg border border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] px-3 py-2 text-[var(--pl-badge-danger-text)]">
-            {error}
-          </div>
-        )}
-
-        {result && (
-          <div className="overflow-hidden rounded-xl border border-[var(--pl-terminal-border)] bg-[var(--pl-terminal-bg)]">
-            <div className="caption-4 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--pl-terminal-border)] bg-[var(--pl-terminal-bar)] px-3 py-2">
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-[#E5E5E5]">{t.tryItActualOutputLabel}</span>
-                <span
-                  className={`caption-3 rounded-full border px-2 py-0 font-mono tabular-nums ${
-                    result.exitCode === 0
-                      ? "border-[#166534] bg-[#052E16] text-[#86EFAC]"
-                      : "border-[#991B1B] bg-[#2A1616] text-[#FCA5A5]"
-                  }`}
-                >
-                  {result.timedOut ? t.tryItTimedOut : `${t.exitCodePrefix} ${result.exitCode}`}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-[#A3A3A0] tabular-nums">
-                  {formatDuration(result.durationMs)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyOutput()}
-                  className="motion-surface caption-5 inline-flex items-center gap-1 rounded-md border border-[#3F3F46] bg-[#272727] px-2 py-0.5 text-[#E4E4E7] hover:bg-[#313131]"
-                >
-                  {copiedOutput ? (
-                    <CheckIcon className="h-3 w-3 text-[#86EFAC]" />
-                  ) : (
-                    <CopyIcon className="h-3 w-3" />
-                  )}
-                  {copiedOutput ? t.tryItCopiedOutput : t.tryItCopyOutput}
-                </button>
-              </div>
-            </div>
-            <pre className="workbench-scroll max-h-60 overflow-auto bg-[var(--pl-terminal-bg)] px-3 py-3 font-mono text-xs leading-relaxed text-[#F5F5F5] whitespace-pre-wrap break-words">
-              {result.stdout.trim().length > 0
-                ? result.stdout
-                : result.stderr.trim().length > 0
-                  ? result.stderr
-                  : t.tryItNoOutput}
-            </pre>
-            {result.stdout.trim().length > 0 && result.stderr.trim().length > 0 && (
-              <pre className="workbench-scroll max-h-32 overflow-auto border-t border-[#3F1D1D] bg-[#2A1616] px-3 py-2 font-mono text-xs text-[#FCA5A5] whitespace-pre-wrap break-words">
-                {result.stderr}
-              </pre>
-            )}
-          </div>
+            <Printed key={label} label={label} text={after} />
+          ),
         )}
       </div>
-    </section>
+    </details>
   );
-};
+}
 
 function formatShortTime(iso?: string): string {
   if (!iso) return "";
@@ -1079,18 +1020,27 @@ function getTimelineKindMeta(
   }
 }
 
+/** What happened, where its label does not say it all. The server words these events in English. */
+function describeEvent(
+  { kind, summary }: NodeTimelineEvent,
+  { activeExecution }: ReconciledNode,
+): string | undefined {
+  if (kind === "verify_pass" || kind === "verify_fail") return undefined;
+  return kind === "dispatch" ? activeExecution?.runnerLabel : summary;
+}
+
 export const NodeInspector: React.FC<NodeInspectorProps> = ({
   node,
-  effectiveHumanState,
-  effectiveReworkDetails,
+  draft,
+  hasBegun,
   priorReviewDecisions,
   draftDecisions,
   onUpdateDecision,
-  draftSignoffs,
-  clearedSignoffNodeIds,
   onUpdateSignoff,
   onHoverImpactNodeIds,
   allNodeTitlesById,
+  work = [],
+  nodes = [],
   edges,
   blueprintGoal,
   onSelectNode,
@@ -1103,37 +1053,53 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   onChangeGeneralNotes,
   onNextAttention,
   onCopyPrompt,
+  copyLabel,
   onDispatched,
   onFocusOrca,
   onCloseTerminal,
   onOpenDelivery,
-  allNodesAccepted,
+  isAllDone,
+  attached,
   apiBase = "",
   locale,
   isDemo,
+  onChooseVerdict,
+  dispatchExtra,
+  onChangeDispatchExtra,
+  startsSending = false,
+  onSaveNodeDrafts,
+  examples,
+  exampleChoice,
+  onTickExample,
+  onExamplesChanged,
+  onToast,
 }) => {
-  const [expandedFiles, setExpandedFiles] = useState<Set<string>>(new Set());
   const [techOpen, setTechOpen] = useState(false);
-  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const [dispatchOpen, setDispatchOpen] = useState(startsSending);
   const [dispatchRunners, setDispatchRunners] = useState<RunnerInfo[]>([]);
+  const [leftOutRunners, setLeftOutRunners] = useState<string[]>([]);
   const [dispatchRunnerId, setDispatchRunnerId] = useState<string>("");
   const [dispatchModel, setDispatchModel] = useState<string>("");
   const [dispatchCustomModel, setDispatchCustomModel] = useState(false);
-  const [dispatchExtra, setDispatchExtra] = useState("");
   const [closingTerminal, setClosingTerminal] = useState(false);
   const [dispatching, setDispatching] = useState(false);
-  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [dispatchError, setDispatchError] = useState<{ message: string; canForce: boolean } | null>(
+    null,
+  );
   const [dispatchLogOpen, setDispatchLogOpen] = useState(false);
+  const [isRunningExamples, setIsRunningExamples] = useState(false);
+  const dispatchExtraRef = useRef<HTMLTextAreaElement | null>(null);
   const liveOutputRef = useRef<HTMLPreElement | null>(null);
   const t = MESSAGES[locale];
 
   const isVerifying = node !== null && verifyingNodeId === node.id;
+  const { answers: newAnswers = [], verdict: newVerdict } = draft?.unsaved ?? {};
+  const hasNewVerdict = newVerdict !== undefined;
+  const hasUnsaved = hasNewVerdict || newAnswers.length > 0;
 
   useEffect(() => {
-    setExpandedFiles(new Set());
     setTechOpen(false);
-    setDispatchOpen(false);
-    setDispatchExtra("");
+    setDispatchOpen(startsSending);
     setDispatchError(null);
     setDispatchLogOpen(false);
   }, [node?.id]);
@@ -1141,28 +1107,23 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   useEffect(() => {
     if (!dispatchOpen || mode.demo || mode.readonly) return;
     let cancelled = false;
-    fetch(`${apiBase}/api/runners?lang=${locale}`, { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) return null;
-        return (await res.json()) as { runners?: RunnerInfo[] };
-      })
-      .then((data) => {
-        if (cancelled || !data?.runners) return;
-        const available = data.runners.filter((r) => r.available);
+    ask<RunnersResponse>({ apiBase, locale }, "/api/runners")
+      .then(({ runners = [], leftOut = [] }) => {
+        if (cancelled) return;
+        const available = runners.filter((r) => r.available);
         setDispatchRunners(available);
-        const pref = loadPreferredRunnerId();
-        const chosen = (pref && available.find((r) => r.id === pref)?.id) || available[0]?.id || "";
+        setLeftOutRunners(leftOut);
         setDispatchRunnerId((prev) =>
-          prev && available.some((r) => r.id === prev) ? prev : chosen,
+          available.some((r) => r.id === prev) ? prev : (presetRunner(runners)?.id ?? ""),
         );
       })
-      .catch(() => {
-        // Non-fatal
+      .catch((err: unknown) => {
+        if (!cancelled) setDispatchError({ message: reasonOf(err), canForce: false });
       });
     return () => {
       cancelled = true;
     };
-  }, [dispatchOpen, apiBase, mode.demo, mode.readonly]);
+  }, [dispatchOpen, apiBase, locale, mode.demo, mode.readonly]);
 
   const selectedDispatchRunner = dispatchRunners.find((r) => r.id === dispatchRunnerId);
 
@@ -1183,45 +1144,55 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
     }
   }, [dispatchOpen, selectedDispatchRunner]);
 
-  const handleDispatchNode = async () => {
-    if (!node || !dispatchRunnerId || dispatching) return;
+  const handleDispatchNode = async (force = false) => {
+    if (!node || !selectedDispatchRunner || dispatching) return;
     setDispatching(true);
     setDispatchError(null);
-    const effectiveModel = selectedDispatchRunner?.supportsModelSelection
+    const effectiveModel = selectedDispatchRunner.supportsModelSelection
       ? dispatchModel.trim()
       : "";
     try {
-      const res = await fetch(`${apiBase}/api/nodes/dispatch`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      // The AI gets what is saved, so what the owner has just said about it goes there first.
+      if (hasUnsaved && !(await onSaveNodeDrafts(node.id))) {
+        setDispatchError({ message: t.dispatchNotSaved, canForce: false });
+        return;
+      }
+      const data = await ask<{ request: RequirementRequest; deliveredToWaiters: number }>(
+        { apiBase, locale },
+        "/api/nodes/dispatch",
+        {
           nodeId: node.id,
           runnerId: dispatchRunnerId,
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(dispatchExtra.trim() ? { extraInstruction: dispatchExtra.trim() } : {}),
+          ...(force ? { forceDispatch: true } : {}),
           locale,
-        }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
-      const data = (await res.json()) as {
-        request: { runnerLabel: string };
-      };
-      savePreferredRunnerId(dispatchRunnerId);
-      if (selectedDispatchRunner?.supportsModelSelection) {
+        },
+      );
+      rememberRunner(selectedDispatchRunner);
+      if (selectedDispatchRunner.supportsModelSelection) {
         savePreferredRunnerModel(dispatchRunnerId, effectiveModel);
       }
-      setDispatchOpen(false);
-      setDispatchExtra("");
-      onDispatched?.(
-        `${t.dispatchToastOk} ${data.request.runnerLabel}${effectiveModel ? ` (${effectiveModel})` : ""}`,
+      const outcome = requestOutcome(
+        data.request,
+        selectedDispatchRunner.kind,
+        data.deliveredToWaiters,
       );
+      if (outcome.status === "failed") {
+        // Keep the box and what was typed in it, so it can be sent again.
+        setDispatchError({ message: describeDispatch(t, outcome).text, canForce: false });
+      } else {
+        if (outcome.status === "sent" && effectiveModel) {
+          outcome.runnerLabel += ` (${effectiveModel})`;
+        }
+        setDispatchOpen(false);
+        onChangeDispatchExtra(node.id, "");
+      }
+      onDispatched?.(outcome);
     } catch (err: unknown) {
-      setDispatchError(err instanceof Error ? err.message : t.unknownError);
+      const canForce =
+        err instanceof ServiceError && err.answer.code === "CONTEXT_RULES_UNREADABLE";
+      setDispatchError({ message: reasonOf(err), canForce });
     } finally {
       setDispatching(false);
     }
@@ -1239,49 +1210,66 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
     }
   }, [liveVerifyOutput]);
 
-  if (!node) {
-    return (
-      <div className="studio-card flex h-full items-center justify-center rounded-2xl p-8 text-center">
-        <div className="flex flex-col items-center">
-          <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-muted)]">
-            <LayersIcon className="h-5 w-5" />
-          </span>
-          <p className="title-4 mt-3 font-semibold text-[var(--pl-text-primary)]">
-            {t.emptyInspectorTitle}
-          </p>
-          <p className="caption-5 mt-1 max-w-xs text-[var(--pl-text-muted)]">
-            {t.emptyInspectorDesc}
-          </p>
-        </div>
-      </div>
-    );
-  }
+  if (!node) return null;
 
-  const displayHumanState = effectiveHumanState ?? node.humanState;
-  const meta = HUMAN_STATE_META[displayHumanState];
-  const activeSignoff =
-    node.id in draftSignoffs
-      ? draftSignoffs[node.id]
-      : clearedSignoffNodeIds?.has(node.id)
-        ? undefined
-        : node.humanSignoff;
-  const isAcceptedStaleWithoutDraft = Boolean(node.signoffStale && !(node.id in draftSignoffs));
-  const isAcceptedSelected = activeSignoff?.action === "accepted" && !isAcceptedStaleWithoutDraft;
-  const staleHasFailureOrFindings = Boolean(
-    node.status === "drift_or_failed" || node.findings.length > 0,
+  const {
+    humanState: displayHumanState,
+    humanSignoff: activeSignoff,
+    reworkDetails: displayReworkDetails = [],
+  } = draft ?? node;
+  const isAcceptedSelected = activeSignoff?.action === "accepted";
+  const isReworkSelected =
+    activeSignoff?.action === "rework" && (Boolean(newVerdict) || !isReworkSettled(node));
+  const canWrite = !mode.demo && !mode.readonly;
+  const canJudge = hasBegun && !mode.readonly;
+  // Delivered work stays accepted, and of work that is part of the base nothing would be left to see.
+  const isSettled = node.iterationId !== undefined || node.workState === "waiting";
+  const canTakeBack = activeSignoff !== undefined && !(isAcceptedSelected && isSettled);
+  // Nobody has to agree to what is done anyway, only to say so when something is wrong with it.
+  const isDoneAnyway = node.humanState === "checked" || node.humanState === "existing";
+  const canAccept = activeSignoff !== undefined || !isDoneAnyway;
+  const lines = describeNode(t, node, locale, draft);
+
+  const { own, touching } = splitExamples(examples, node);
+  const checks = checksOf(node);
+  const outdated = own.filter(
+    ({ isConfirmed, counts, state }) => isConfirmed && counts && state === "changed",
   );
-  const staleNeedsVerify = Boolean(
-    node.signoffStale &&
-      (staleHasFailureOrFindings || (node.evidenceStale && node.latestEvidence !== null)),
-  );
-  const staleBannerText = staleHasFailureOrFindings
-    ? t.staleSignoffFailedHint
-    : node.needsAutoReverify
-      ? t.autoReverifyPendingNotice
-      : node.evidenceStale && node.latestEvidence !== null
-        ? t.staleSignoffNeedVerifyHint
-        : t.staleSignoffNeedReacceptHint;
-  const displayReworkDetails = effectiveReworkDetails ?? node.reworkDetails ?? [];
+  const needsRun =
+    canWrite &&
+    checks.level === "changed" &&
+    !checks.willRerun &&
+    (outdated.length > 0 || Boolean(node.verifyCmd));
+  const runOutdated = async () => {
+    if (outdated.length === 0) {
+      onRequestVerify(node);
+      return;
+    }
+    setIsRunningExamples(true);
+    const ids = outdated.map(({ exampleId }) => exampleId);
+    const { refusal } = await changeExamples({ apiBase, locale }, { action: "run", ids });
+    setIsRunningExamples(false);
+    if (refusal) onToast("error", refusal.text);
+    onExamplesChanged();
+  };
+
+  // Accepting also confirms the examples that wait, but not while the owner is doing something else.
+  const waiting =
+    canWrite && canJudge && !isReworkSelected && (newVerdict || !isAcceptedSelected)
+      ? listWaiting(examples, node)
+      : [];
+  const tickedCount = waiting.filter((example) => isTicked(example, exampleChoice)).length;
+
+  const askForExample = () => {
+    if (!dispatchExtra.includes(t.exAskAiText)) {
+      const typed = dispatchExtra.trim();
+      onChangeDispatchExtra(node.id, typed ? `${typed}\n${t.exAskAiText}` : t.exAskAiText);
+    }
+    setDispatchOpen(true);
+    // It only exists after the next drawing; focusing also scrolls there.
+    window.requestAnimationFrame(() => dispatchExtraRef.current?.focus());
+  };
+
   const verifyDisabled = mode.demo || mode.readonly || !node.verifyCmd || isVerifying;
   const verifyDisabledReason = mode.demo
     ? t.verifyDisabledDemo
@@ -1294,183 +1282,75 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   const totalAdds = node.matchedFiles.reduce((sum, f) => sum + f.additions, 0);
   const totalDels = node.matchedFiles.reduce((sum, f) => sum + f.deletions, 0);
   const ciPass = node.latestEvidence?.exitCode === 0;
-  const ciFail = node.latestEvidence !== null && node.latestEvidence.exitCode !== 0;
-
-  const toggleFile = (filePath: string) => {
-    setExpandedFiles((prev) => {
-      const next = new Set(prev);
-      if (next.has(filePath)) next.delete(filePath);
-      else next.add(filePath);
-      return next;
-    });
-  };
+  const ciFail = node.latestEvidence !== null && !ciPass && !node.evidenceStale;
 
   const priorMap = new Map<string, ReviewDecision>();
   for (const decision of priorReviewDecisions) {
     priorMap.set(decision.assumptionId, decision);
   }
 
-  const setSignoffAction = (action: "accepted" | "rework") => {
-    onUpdateSignoff(
-      {
-        nodeId: node.id,
-        action,
-        ...(activeSignoff?.note ? { note: activeSignoff.note } : {}),
-        updatedAt: new Date().toISOString(),
-      },
-      node.id,
-    );
+  const setNoteOnce = (once: boolean) => {
+    if (!activeSignoff) return;
+    onUpdateSignoff(node.id, {
+      ...activeSignoff,
+      noteScope: once ? "once" : "standing",
+      updatedAt: new Date().toISOString(),
+    });
   };
+
+  const noteOnceBox = activeSignoff && (
+    <div className="caption-5 flex flex-wrap items-center gap-x-2 gap-y-1">
+      <label className="flex cursor-pointer items-center gap-1.5 text-[var(--pl-text-primary)]">
+        <input
+          type="checkbox"
+          checked={isNoteOnce(activeSignoff, node.humanSignoff)}
+          onChange={(e) => setNoteOnce(e.target.checked)}
+          className="h-3.5 w-3.5 accent-[var(--pl-accent)]"
+        />
+        {t.noteOnceLabel}
+      </label>
+      <span className="text-[var(--pl-text-muted)]">{t.noteOnceHint}</span>
+    </div>
+  );
 
   const setSignoffNote = (note: string) => {
-    onUpdateSignoff(
-      {
-        nodeId: node.id,
-        action: activeSignoff?.action ?? "rework",
-        ...(note.length > 0 ? { note } : {}),
-        updatedAt: new Date().toISOString(),
-      },
-      node.id,
-    );
+    const noteScope = noteScopeAfterEdit(note, activeSignoff, node.humanSignoff);
+    onUpdateSignoff(node.id, {
+      nodeId: node.id,
+      action: activeSignoff?.action ?? "rework",
+      ...(note.length > 0 ? { note } : {}),
+      ...(noteScope ? { noteScope } : {}),
+      updatedAt: new Date().toISOString(),
+    });
   };
-
-  // Surface only verified runs or inline screenshot previews on the calm main view
-  const surfacedProofs = (node.behaviorProofs ?? [])
-    .map((proof, idx) => ({
-      proof,
-      verification: node.proofVerifications?.[idx],
-    }))
-    .filter(
-      ({ proof, verification }) =>
-        verification?.status === "verified_evidence" ||
-        (proof.kind === "preview" && Boolean(proof.source && IMAGE_EXT_RE.test(proof.source))),
-    );
-
-  // Move unverified/source-only text proofs quietly into Technical Details
-  const detailProofs = (node.behaviorProofs ?? [])
-    .map((proof, idx) => ({
-      proof,
-      verification: node.proofVerifications?.[idx],
-    }))
-    .filter(
-      ({ proof, verification }) =>
-        !(
-          verification?.status === "verified_evidence" ||
-          (proof.kind === "preview" && Boolean(proof.source && IMAGE_EXT_RE.test(proof.source)))
-        ),
-    );
-
-  const topDeltas = (node.behaviorDeltas ?? []).slice(0, 3);
-  const showOutcomeCard =
-    topDeltas.length > 0 || Boolean(node.concreteExample) || surfacedProofs.length > 0;
-
-  const incomingCount = (edges ?? []).filter((e) => e.to === node.id).length;
-  const outgoingCount = (edges ?? []).filter((e) => e.from === node.id).length;
 
   return (
     <div className="workbench-scroll flex h-full flex-col gap-3 overflow-y-auto pr-1">
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-3 pb-4">
         {/* 1. Primary Task Card */}
         <section className="studio-card rounded-2xl p-6">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <h2 className="heading-6 text-[var(--pl-text-primary)]">
-              {getDemoNodeTitle(node.id, node.title, isDemo, locale)}
-            </h2>
-            <span
-              className="caption-4 inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5"
-              style={{
-                backgroundColor: meta.badgeBg,
-                borderColor: meta.badgeBorder,
-                color: meta.badgeText,
-              }}
-            >
-              <span
-                className="inline-block h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: meta.dotColor }}
-              />
-              {getHumanStateLabel(
-                displayHumanState,
-                locale,
-                node.matchedFiles.length > 0 || node.latestEvidence !== null,
-              )}
-            </span>
+          <h2 className="heading-6 text-[var(--pl-text-primary)]">
+            {getDemoNodeTitle(node.id, node.title, isDemo, locale)}
+          </h2>
+          <div className="mt-2 flex flex-wrap items-start gap-x-3 gap-y-1.5">
+            <StatusLines {...lines} />
+            {needsRun && (
+              <button
+                type="button"
+                className={SMALL_BUTTON}
+                disabled={isVerifying || isRunningExamples}
+                onClick={() => void runOutdated()}
+              >
+                {isVerifying || isRunningExamples ? t.exRunning : t.exRunBtn}
+              </button>
+            )}
           </div>
 
-          <p className="body-6 mt-2.5 leading-relaxed text-[var(--pl-text-secondary)]">
+          <p className="body-6 mt-3 leading-relaxed text-[var(--pl-text-secondary)]">
             {getDemoNodeSummary(node.id, node.summary, isDemo, locale)}
           </p>
 
-          {/* Compact Quick Telemetry Strip */}
-          <div className="mt-4 grid grid-cols-3 gap-2">
-            <div className="rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] px-3 py-2">
-              <div className="caption-5 text-[var(--pl-text-faint)]">{t.inspectorStatFiles}</div>
-              <div className="caption-4 mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[var(--pl-text-primary)] tabular-nums">
-                <span>{node.matchedFiles.length}</span>
-                {node.matchedFiles.length > 0 && (
-                  <span className="text-[var(--pl-text-faint)]">
-                    <span className="text-[var(--pl-badge-success-text)]">+{totalAdds}</span>/
-                    <span className="text-[var(--pl-badge-danger-text)]">-{totalDels}</span>
-                  </span>
-                )}
-              </div>
-            </div>
-            <div className="rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] px-3 py-2">
-              <div className="caption-5 text-[var(--pl-text-faint)]">{t.inspectorStatVerify}</div>
-              <div
-                className={`caption-4 mt-0.5 truncate font-mono tabular-nums ${
-                  ciPass
-                    ? "text-[var(--pl-badge-success-text)]"
-                    : ciFail
-                      ? "text-[var(--pl-badge-danger-text)]"
-                      : "text-[var(--pl-text-muted)]"
-                }`}
-              >
-                {node.latestEvidence
-                  ? `${t.exitCodePrefix} ${node.latestEvidence.exitCode} · ${formatDuration(node.latestEvidence.durationMs)}`
-                  : t.inspectorStatNotRun}
-              </div>
-            </div>
-            <div className="rounded-xl border border-[var(--pl-border)] bg-[var(--pl-surface)] px-3 py-2">
-              <div className="caption-5 text-[var(--pl-text-faint)]">{t.inspectorStatLineage}</div>
-              <div className="caption-4 mt-0.5 font-mono text-[var(--pl-text-primary)] tabular-nums">
-                ↑ {incomingCount} · ↓ {outgoingCount}
-              </div>
-            </div>
-          </div>
-
-          {node.signoffStale && (staleNeedsVerify || !draftSignoffs[node.id]) && (
-            <div className="caption-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] px-3 py-2 text-[var(--pl-badge-warn-text)]">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <AlertTriangleIcon className="h-3.5 w-3.5 shrink-0" />
-                <span>{staleBannerText}</span>
-              </div>
-              {staleNeedsVerify && !mode.demo && !mode.readonly && node.verifyCmd ? (
-                <button
-                  type="button"
-                  disabled={isVerifying}
-                  onClick={() => onRequestVerify(node)}
-                  className="motion-surface caption-4 shrink-0 rounded-lg border border-[var(--pl-badge-warn-border)] bg-[var(--pl-surface)] px-2.5 py-1 text-[var(--pl-text-primary)] hover:border-[var(--pl-text-primary)] disabled:opacity-50"
-                >
-                  {isVerifying ? t.runningVerify : t.staleSignoffRunVerifyBtn}
-                </button>
-              ) : !staleNeedsVerify && !mode.readonly && !(node.id in draftSignoffs) ? (
-                <button
-                  type="button"
-                  onClick={() => setSignoffAction("accepted")}
-                  className="motion-surface caption-4 shrink-0 rounded-lg border border-[var(--pl-badge-warn-border)] bg-[var(--pl-surface)] px-2.5 py-1 text-[var(--pl-text-primary)] hover:border-[var(--pl-badge-success-dot)]"
-                >
-                  {t.signoffReacceptBtn}
-                </button>
-              ) : null}
-            </div>
-          )}
-
-          {displayHumanState === "human_accepted" && node.autoReverifiedAt && (
-            <div className="caption-5 mt-3 flex items-center gap-1.5 rounded-lg border border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] px-3 py-2 text-[var(--pl-badge-success-text)]">
-              <CheckIcon className="h-3.5 w-3.5 shrink-0" />
-              <span>{t.autoReverifiedNotice}</span>
-            </div>
-          )}
+          {node.ruleViolations && <RuleViolations items={node.ruleViolations} t={t} />}
 
           {node.previousReworkNote && displayReworkDetails.length === 0 && (
             <div className="caption-5 mt-3 rounded-lg border border-[var(--pl-badge-sky-border)] bg-[var(--pl-badge-sky-bg)] px-3 py-2 text-[var(--pl-badge-sky-text)]">
@@ -1479,7 +1359,13 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
             </div>
           )}
 
-          {displayHumanState === "human_accepted" &&
+          {node.look && displayHumanState !== "human_accepted" && (
+            <div className="mt-3">
+              <LookSteps steps={node.look} t={t} />
+            </div>
+          )}
+
+          {isFinished(displayHumanState) &&
             node.sharedFileUpdates &&
             node.sharedFileUpdates.length > 0 && (
               <div className="caption-5 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-muted)] px-3 py-2 text-[var(--pl-text-secondary)]">
@@ -1510,7 +1396,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
               </div>
             )}
 
-          {(displayReworkDetails.length > 0 || node.reworkReasons.length > 0) && (
+          {displayReworkDetails.length > 0 && (
             <div
               className={`caption-5 mt-3 rounded-lg border px-3 py-2.5 ${
                 displayHumanState === "blocked_upstream"
@@ -1523,58 +1409,75 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                 {t.signoffReworkReasonsTitle}
               </div>
               <ul className="list-disc space-y-0.5 pl-4">
-                {displayReworkDetails.length > 0
-                  ? displayReworkDetails.map((d, idx) => (
-                      <li key={`${d.kind}-${d.sourceNodeId}-${idx}`}>
-                        {formatReworkDetailText(d, locale)}
-                      </li>
-                    ))
-                  : node.reworkReasons.map((r) => <li key={r}>{r}</li>)}
+                {displayReworkDetails.map((d, idx) => (
+                  <li key={`${d.kind}-${d.sourceNodeId}-${idx}`}>
+                    {formatReworkDetailText(d, node, isDemo, locale)}
+                  </li>
+                ))}
               </ul>
             </div>
           )}
 
           {/* Direct Action Bar */}
-          {!mode.readonly && (
+          {!mode.readonly && (hasBegun || hasNewVerdict || canTakeBack || onNextAttention) && (
             <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-[var(--pl-border-subtle)] pt-4">
-              <button
-                type="button"
-                onClick={() => setSignoffAction("accepted")}
-                aria-pressed={isAcceptedSelected}
-                className={`motion-surface button-xsm inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
-                  isAcceptedSelected
-                    ? "border-[var(--pl-badge-success-dot)] bg-[var(--pl-badge-success-bg)] text-[var(--pl-badge-success-text)]"
-                    : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-primary)] hover:border-[var(--pl-badge-success-dot)]"
-                }`}
-              >
-                <CheckIcon className="h-3.5 w-3.5" />
-                {isAcceptedStaleWithoutDraft ? t.signoffReacceptBtn : t.signoffAcceptedBtn}
-              </button>
+              {hasBegun && (
+                <>
+                  {canAccept && (
+                    <button
+                      type="button"
+                      onClick={() => onChooseVerdict("accepted")}
+                      aria-pressed={isAcceptedSelected}
+                      className={`motion-surface button-xsm inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
+                        isAcceptedSelected
+                          ? "border-[var(--pl-badge-success-dot)] bg-[var(--pl-badge-success-bg)] text-[var(--pl-badge-success-text)]"
+                          : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-primary)] hover:border-[var(--pl-badge-success-dot)]"
+                      }`}
+                    >
+                      <CheckIcon className="h-3.5 w-3.5" />
+                      {tickedCount > 0
+                        ? t.exAcceptWith.replace("{n}", String(tickedCount))
+                        : t.signoffAcceptedBtn}
+                    </button>
+                  )}
 
-              <button
-                type="button"
-                onMouseEnter={() => onHoverImpactNodeIds([node.id, ...node.downstreamNodeIds])}
-                onMouseLeave={() => onHoverImpactNodeIds([])}
-                onClick={() => setSignoffAction("rework")}
-                aria-pressed={activeSignoff?.action === "rework"}
-                className={`motion-surface button-xsm inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
-                  activeSignoff?.action === "rework"
-                    ? "border-[var(--pl-badge-danger-dot)] bg-[var(--pl-badge-danger-bg)] text-[var(--pl-badge-danger-text)]"
-                    : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-primary)] hover:border-[var(--pl-badge-danger-dot)]"
-                }`}
-              >
-                <RefreshIcon className="h-3.5 w-3.5" />
-                {t.signoffReworkBtn}
-              </button>
+                  <button
+                    type="button"
+                    onMouseEnter={() => onHoverImpactNodeIds([node.id, ...node.downstreamNodeIds])}
+                    onMouseLeave={() => onHoverImpactNodeIds([])}
+                    onClick={() => onChooseVerdict("rework")}
+                    aria-pressed={isReworkSelected}
+                    className={`motion-surface button-xsm inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
+                      isReworkSelected
+                        ? "border-[var(--pl-badge-danger-dot)] bg-[var(--pl-badge-danger-bg)] text-[var(--pl-badge-danger-text)]"
+                        : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-primary)] hover:border-[var(--pl-badge-danger-dot)]"
+                    }`}
+                  >
+                    <RefreshIcon className="h-3.5 w-3.5" />
+                    {t.signoffReworkBtn}
+                  </button>
+                </>
+              )}
 
-              {activeSignoff && (
+              {hasNewVerdict ? (
                 <button
                   type="button"
-                  onClick={() => onUpdateSignoff(null, node.id)}
-                  className="motion-surface caption-4 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] px-2.5 py-2 text-[var(--pl-text-muted)] hover:text-[var(--pl-text-primary)] active:scale-[0.98]"
+                  onClick={() => onUpdateSignoff(node.id)}
+                  className={QUIET_BUTTON}
                 >
                   {t.signoffClearBtn}
                 </button>
+              ) : (
+                canTakeBack && (
+                  <button
+                    type="button"
+                    title={t.signoffTakeBackHint}
+                    onClick={() => onUpdateSignoff(node.id, null)}
+                    className={QUIET_BUTTON}
+                  >
+                    {isAcceptedSelected ? t.signoffTakeBackYes : t.signoffTakeBackNo}
+                  </button>
+                )
               )}
 
               {onNextAttention && (
@@ -1589,15 +1492,60 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
             </div>
           )}
 
-          {!mode.readonly && activeSignoff?.action === "rework" && (
+          {waiting.length > 0 && (
+            <div className="mt-3 space-y-1.5">
+              <p className="caption-5 text-[var(--pl-text-muted)]">{t.exAcceptNote}</p>
+              {waiting.map((example) => (
+                <label
+                  key={example.exampleId}
+                  className="caption-4 flex cursor-pointer items-start gap-2 text-[var(--pl-text-primary)]"
+                >
+                  <input
+                    type="checkbox"
+                    checked={isTicked(example, exampleChoice)}
+                    onChange={(e) => onTickExample(example, e.target.checked)}
+                    className="mt-px h-3.5 w-3.5 shrink-0 accent-[var(--pl-accent)]"
+                  />
+                  <span className="min-w-0 break-words">
+                    <span className="mr-2">{example.title}</span>
+                    <ExampleState example={example} t={t} />
+                    {example.whyNot === "manual" && (
+                      <span className="caption-5 ml-2 text-[var(--pl-text-muted)]">
+                        {t.exManualOnly}
+                      </span>
+                    )}
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+
+          {canJudge && isAcceptedSelected && (
+            <div className="mt-3 space-y-2">
+              <input
+                type="text"
+                value={activeSignoff.note ?? ""}
+                onChange={(e) => setSignoffNote(e.target.value)}
+                placeholder={t.signoffAcceptNotePlaceholder}
+                aria-label={t.signoffAcceptNotePlaceholder}
+                className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none"
+              />
+              {noteOnceBox}
+            </div>
+          )}
+
+          {canJudge && isReworkSelected && (
             <div className="mt-3 space-y-2">
               <input
                 type="text"
                 value={activeSignoff.note ?? ""}
                 onChange={(e) => setSignoffNote(e.target.value)}
                 placeholder={t.signoffReworkPlaceholder}
+                // The panel starts here when the owner has just chosen to send it back.
+                data-first-focus={(newVerdict && !activeSignoff.note) || undefined}
                 className="caption-2 w-full rounded-lg border border-[var(--pl-badge-danger-border)] bg-[var(--pl-surface)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-badge-danger-dot)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-badge-danger-border)]"
               />
+              {noteOnceBox}
               {node.downstreamNodeIds.length > 0 && (
                 <div className="caption-5 flex flex-wrap items-center gap-1.5 text-[var(--pl-badge-warn-text)]">
                   <span>{t.signoffDownstreamWarning}</span>
@@ -1616,18 +1564,18 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
             </div>
           )}
 
-          {/* All accepted delivery callout */}
-          {allNodesAccepted && onOpenDelivery && (
+          {/* Everything is done: deliver it */}
+          {isAllDone && onOpenDelivery && (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] px-3 py-2">
               <span className="caption-4 font-medium text-[var(--pl-badge-success-text)]">
-                {t.allAcceptedBannerTitle}
+                {t.allDoneBannerTitle}
               </span>
               <button
                 type="button"
                 onClick={onOpenDelivery}
                 className="motion-surface caption-4 rounded-lg border border-[var(--pl-badge-success-dot)] bg-[var(--pl-surface-elevated)] px-2.5 py-1 font-medium text-[var(--pl-badge-success-text)] hover:bg-[var(--pl-surface-hover)]"
               >
-                {t.allAcceptedBannerBtn}
+                {t.allDoneBannerBtn}
               </button>
             </div>
           )}
@@ -1646,12 +1594,10 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                         className={`caption-4 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium ${
                           node.activeExecution.status === "failed"
                             ? "border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] text-[var(--pl-badge-danger-text)]"
-                            : node.activeExecution.status === "done"
-                              ? "border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] text-[var(--pl-badge-success-text)]"
-                              : node.activeExecution.status === "running" ||
-                                  node.activeExecution.status === "dispatched"
-                                ? "border-[var(--pl-badge-info-border)] bg-[var(--pl-badge-info-bg)] text-[var(--pl-badge-info-text)]"
-                                : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-secondary)]"
+                            : node.activeExecution.status === "running" ||
+                                node.activeExecution.status === "dispatched"
+                              ? "border-[var(--pl-badge-info-border)] bg-[var(--pl-badge-info-bg)] text-[var(--pl-badge-info-text)]"
+                              : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-secondary)]"
                         }`}
                       >
                         {(node.activeExecution.status === "running" ||
@@ -1745,13 +1691,18 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                 <div className="mt-2.5 space-y-2 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] p-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <select
+                      aria-label={t.newRequestRunnerLabel}
+                      data-first-focus={startsSending || undefined}
                       value={dispatchRunnerId}
-                      onChange={(e) => setDispatchRunnerId(e.target.value)}
+                      onChange={(e) => {
+                        setDispatchRunnerId(e.target.value);
+                        setDispatchError(null);
+                      }}
                       className="caption-4 min-w-[180px] flex-1 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-1.5 text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none"
                     >
                       {dispatchRunners.map((r) => (
                         <option key={r.id} value={r.id}>
-                          {r.label}
+                          {nameRunner(t, r)}
                         </option>
                       ))}
                     </select>
@@ -1761,9 +1712,19 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       onClick={() => void handleDispatchNode()}
                       className="motion-surface button-xsm rounded-lg border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-3 py-1.5 text-[var(--pl-cta-text)] hover:bg-[var(--pl-cta-hover)] disabled:opacity-50"
                     >
-                      {dispatching ? t.dispatchSubmittingBtn : t.dispatchSubmitBtn}
+                      {dispatching
+                        ? t.dispatchSubmittingBtn
+                        : hasUnsaved
+                          ? t.dispatchSaveAndSendBtn
+                          : t.dispatchSubmitBtn}
                     </button>
                   </div>
+                  <RunnerNote
+                    runner={selectedDispatchRunner}
+                    model={dispatchModel}
+                    leftOut={leftOutRunners}
+                    t={t}
+                  />
                   {selectedDispatchRunner?.supportsModelSelection && (
                     <div className="space-y-1.5">
                       <select
@@ -1812,15 +1773,31 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       )}
                     </div>
                   )}
-                  <input
-                    type="text"
+                  <textarea
+                    ref={dispatchExtraRef}
+                    rows={2}
                     value={dispatchExtra}
-                    onChange={(e) => setDispatchExtra(e.target.value)}
+                    onChange={(e) => onChangeDispatchExtra(node.id, e.target.value)}
                     placeholder={t.dispatchExtraPlaceholder}
+                    aria-label={t.dispatchExtraPlaceholder}
                     className="caption-4 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-1.5 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none"
                   />
                   {dispatchError && (
-                    <p className="caption-4 text-[var(--pl-badge-danger-text)]">{dispatchError}</p>
+                    <div role="alert" className="flex flex-wrap items-center gap-2">
+                      <p className="caption-4 min-w-[180px] flex-1 whitespace-pre-line text-[var(--pl-badge-danger-text)]">
+                        {dispatchError.message}
+                      </p>
+                      {dispatchError.canForce && (
+                        <button
+                          type="button"
+                          disabled={dispatching || !dispatchRunnerId}
+                          onClick={() => void handleDispatchNode(true)}
+                          className="motion-surface caption-4 rounded-lg border border-[var(--pl-badge-danger-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-1 font-medium text-[var(--pl-badge-danger-text)] hover:border-[var(--pl-badge-danger-dot)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] disabled:opacity-50"
+                        >
+                          {t.dispatchAnywayBtn}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -1828,7 +1805,119 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
           )}
         </section>
 
-        {/* 1.5 Lineage & Progress History (Calm 3-row Provenance Card) */}
+        {work.length > 0 && (
+          <section className="space-y-2">
+            <h3 className="title-4 px-1 font-semibold text-[var(--pl-text-primary)]">
+              {t.workTitle}
+            </h3>
+            <WorkList work={work} nodes={nodes} locale={locale} isWhole />
+          </section>
+        )}
+
+        {/* 2. Decisions (ONLY rendered when this node actually has assumptions!) */}
+        {node.assumptionStates.length > 0 && (
+          <section className="studio-card rounded-2xl p-4">
+            <div className="mb-3 flex items-center gap-2">
+              <SlidersIcon className="h-4 w-4 text-[var(--pl-text-muted)]" />
+              <h3 className="title-4 font-semibold text-[var(--pl-text-primary)]">
+                {t.section2Title}
+              </h3>
+            </div>
+            <div className="flex flex-col gap-3">
+              {node.assumptionStates.map((assumption) => {
+                const draft = draftDecisions[assumption.id];
+                const activeDecision = draft ?? assumption.decision;
+                return (
+                  <AssumptionCard
+                    key={assumption.id}
+                    nodeId={node.id}
+                    assumption={assumption}
+                    priorDecision={priorMap.get(assumption.id)}
+                    activeDecision={activeDecision}
+                    isDraftModified={draft !== undefined}
+                    onUpdateDecision={onUpdateDecision}
+                    onHoverImpactNodeIds={onHoverImpactNodeIds}
+                    allNodeTitlesById={allNodeTitlesById}
+                    onSelectNode={onSelectNode}
+                    disabled={mode.readonly}
+                    locale={locale}
+                    isDemo={isDemo}
+                  />
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* 3. Examples made for this milestone, and those that also cover its files */}
+        <section className="studio-card space-y-3 rounded-2xl p-4">
+          <ExamplesSection
+            key={`${apiBase}:${node.id}`}
+            card={{ id: `node:${node.id}`, name: node.title }}
+            examples={own}
+            apiBase={apiBase}
+            locale={locale}
+            canWrite={canWrite}
+            onChanged={onExamplesChanged}
+            onToast={onToast}
+            paths={node.expectedFiles}
+            nodeId={node.id}
+            empty={
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="caption-5 text-[var(--pl-text-muted)]">{t.exNoneYet}</p>
+                {canWrite && (
+                  <button type="button" className={SMALL_BUTTON} onClick={askForExample}>
+                    {t.exAskAiBtn}
+                  </button>
+                )}
+              </div>
+            }
+          />
+          {touching.length > 0 && (
+            <div className="space-y-1.5 border-t border-[var(--pl-border-subtle)] pt-3">
+              <p className="caption-5 text-[var(--pl-text-faint)]">{t.exTouchingTitle}</p>
+              {touching.map((example) => (
+                <details key={`${apiBase}:${example.exampleId}`}>
+                  <summary className="caption-5 cursor-pointer text-[var(--pl-text-muted)] hover:text-[var(--pl-text-primary)]">
+                    <span className="mr-2">{example.title}</span>
+                    <ExampleState example={example} t={t} />
+                  </summary>
+                  <div className="mt-2">
+                    <ExampleCard
+                      example={example}
+                      apiBase={apiBase}
+                      locale={locale}
+                      canWrite={canWrite}
+                      onChanged={onExamplesChanged}
+                      onToast={onToast}
+                    />
+                  </div>
+                </details>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* 4. What changes for whoever uses it */}
+        {node.behaviorDeltas && node.behaviorDeltas.length > 0 && (
+          <section className="studio-card rounded-2xl p-4">
+            <h3 className="title-4 mb-3 font-semibold text-[var(--pl-text-primary)]">
+              {t.outcomesTitle}
+            </h3>
+            <ul className="caption-2 space-y-2 text-[var(--pl-text-secondary)]">
+              {node.behaviorDeltas.map((delta) => (
+                <li key={delta} className="flex items-start gap-2.5">
+                  <span className="mt-2 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--pl-accent)]" />
+                  <span>{delta}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {attached}
+
+        {/* 5. Lineage & Progress History (Calm 3-row Provenance Card) */}
         {(() => {
           const incomingEdges = (edges ?? []).filter((e) => e.to === node.id);
           const outgoingEdges = (edges ?? []).filter((e) => e.from === node.id);
@@ -1927,6 +2016,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                     {timelineItems.map((ev, idx) => {
                       const evMeta = getTimelineKindMeta(ev.kind, locale);
                       const shortAt = formatShortTime(ev.at);
+                      const told = describeEvent(ev, node);
                       return (
                         <li
                           key={`${ev.kind}-${idx}`}
@@ -1942,11 +2032,9 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                             </span>
                           )}
                           <span className="font-semibold text-[var(--pl-text-primary)]">
-                            {evMeta.label}
+                            {ev.isRejected ? t.timelineKindReject : evMeta.label}
                           </span>
-                          {ev.summary && (
-                            <span className="text-[var(--pl-text-secondary)]">{ev.summary}</span>
-                          )}
+                          {told && <span className="text-[var(--pl-text-secondary)]">{told}</span>}
                           {ev.detail && (
                             <span className="text-[var(--pl-text-muted)]">({ev.detail})</span>
                           )}
@@ -1960,128 +2048,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
           );
         })()}
 
-        {/* 2. Decisions (ONLY rendered when this node actually has assumptions!) */}
-        {node.assumptionStates.length > 0 && (
-          <section className="studio-card rounded-2xl p-4">
-            <div className="mb-3 flex items-center gap-2">
-              <SlidersIcon className="h-4 w-4 text-[var(--pl-text-muted)]" />
-              <h3 className="title-4 font-semibold text-[var(--pl-text-primary)]">
-                {t.section2Title}
-              </h3>
-            </div>
-            <div className="flex flex-col gap-3">
-              {node.assumptionStates.map((assumption) => {
-                const draft = draftDecisions[assumption.id];
-                const activeDecision = draft ?? assumption.decision;
-                return (
-                  <AssumptionCard
-                    key={assumption.id}
-                    nodeId={node.id}
-                    assumption={assumption}
-                    priorDecision={priorMap.get(assumption.id)}
-                    activeDecision={activeDecision}
-                    isDraftModified={draft !== undefined}
-                    onUpdateDecision={onUpdateDecision}
-                    onHoverImpactNodeIds={onHoverImpactNodeIds}
-                    allNodeTitlesById={allNodeTitlesById}
-                    onSelectNode={onSelectNode}
-                    disabled={mode.readonly}
-                    locale={locale}
-                    isDemo={isDemo}
-                  />
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        {/* 3. Live Try-It Sandbox — prominent above the fold! */}
-        {node.tryIt && (
-          <TryItSandbox
-            nodeId={node.id}
-            spec={node.tryIt}
-            disabled={mode.demo || mode.readonly}
-            apiBase={apiBase}
-            locale={locale}
-          />
-        )}
-
-        {/* 4. Single Unified Outcome Card */}
-        {showOutcomeCard && (
-          <section className="studio-card rounded-2xl p-4">
-            <h3 className="title-4 mb-3 font-semibold text-[var(--pl-text-primary)]">
-              {t.outcomesTitle}
-            </h3>
-
-            {topDeltas.length > 0 ? (
-              <ul className="caption-2 space-y-2 text-[var(--pl-text-secondary)]">
-                {topDeltas.map((delta) => (
-                  <li key={delta} className="flex items-start gap-2.5">
-                    <span className="mt-2 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--pl-accent)]" />
-                    <span>{delta}</span>
-                  </li>
-                ))}
-              </ul>
-            ) : node.concreteExample ? (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <div className="rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] p-3">
-                  <div className="caption-3 mb-1 uppercase tracking-wider text-[var(--pl-text-faint)]">
-                    {t.inputBefore}
-                  </div>
-                  <p className="caption-5 text-[var(--pl-text-primary)] whitespace-pre-wrap break-words">
-                    {node.concreteExample.input}
-                  </p>
-                </div>
-                <div className="rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] p-3">
-                  <div className="caption-3 mb-1 uppercase tracking-wider text-[var(--pl-text-faint)]">
-                    {t.outputAfter}
-                  </div>
-                  <p className="caption-5 text-[var(--pl-text-primary)] whitespace-pre-wrap break-words">
-                    {node.concreteExample.output}
-                  </p>
-                </div>
-              </div>
-            ) : null}
-
-            {surfacedProofs.length > 0 && (
-              <div className="mt-3 flex flex-col gap-2">
-                {surfacedProofs.map(({ proof, verification }, idx) => (
-                  <div
-                    key={`${proof.label}-${idx}`}
-                    className="rounded-lg border border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] p-3"
-                  >
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span className="caption-3 text-[var(--pl-badge-success-text)]">
-                        {proof.label}
-                      </span>
-                      {verification?.status === "verified_evidence" && (
-                        <span className="caption-4 rounded-full border border-[var(--pl-badge-success-border)] bg-[var(--pl-surface-elevated)] px-2 py-0 text-[var(--pl-badge-success-text)]">
-                          {t.proofVerifiedEvidence}
-                        </span>
-                      )}
-                    </div>
-                    {proof.kind === "preview" && proof.source && IMAGE_EXT_RE.test(proof.source) ? (
-                      <div className="overflow-hidden rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] p-1">
-                        <img
-                          src={`${apiBase}/api/artifact?path=${encodeURIComponent(proof.source)}`}
-                          alt={proof.label}
-                          className="max-h-72 w-full rounded object-contain"
-                          loading="lazy"
-                        />
-                      </div>
-                    ) : (
-                      <pre className="workbench-scroll overflow-x-auto text-xs text-[var(--pl-text-primary)] whitespace-pre-wrap break-words">
-                        {proof.after}
-                      </pre>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* 5. Single Quiet Collapsible Technical Details Drawer */}
+        {/* 6. Single Quiet Collapsible Technical Details Drawer */}
         <section className="studio-card overflow-hidden rounded-2xl">
           <button
             type="button"
@@ -2134,92 +2101,16 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                     {t.noMatchedFiles}
                   </div>
                 ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {node.matchedFiles.map((file) => {
-                      const isExpanded = expandedFiles.has(file.path);
-                      const pill = getFileStatusPill(file.status, locale);
-                      return (
-                        <div
-                          key={file.path}
-                          className="overflow-hidden rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)]"
-                        >
-                          <button
-                            type="button"
-                            aria-expanded={isExpanded}
-                            onClick={() => toggleFile(file.path)}
-                            className="motion-surface caption-5 flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--pl-surface-hover)]"
-                          >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              {isExpanded ? (
-                                <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-[var(--pl-text-muted)]" />
-                              ) : (
-                                <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--pl-text-muted)]" />
-                              )}
-                              <span className="truncate font-mono text-[var(--pl-text-primary)]">
-                                {file.path}
-                              </span>
-                            </span>
-                            <span className="flex shrink-0 items-center gap-2">
-                              <span
-                                className={`caption-4 rounded-full border px-2 py-0 ${pill.className}`}
-                              >
-                                {pill.label}
-                              </span>
-                              <span className="font-mono tabular-nums">
-                                <span className="text-[var(--pl-badge-success-text)]">
-                                  +{file.additions}
-                                </span>
-                                <span className="text-[var(--pl-text-faint)]">/</span>
-                                <span className="text-[var(--pl-badge-danger-text)]">
-                                  -{file.deletions}
-                                </span>
-                              </span>
-                            </span>
-                          </button>
-                          {isExpanded && (
-                            <InlineDiffPanel
-                              filePath={file.path}
-                              apiBase={apiBase}
-                              locale={locale}
-                            />
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <ChangedFiles
+                    key={node.id}
+                    files={node.matchedFiles}
+                    apiBase={apiBase}
+                    locale={locale}
+                  />
                 )}
               </div>
 
-              {/* Source-only / unverified AI proof claims tucked here */}
-              {detailProofs.length > 0 && (
-                <div>
-                  <div className="caption-3 mb-2 text-[var(--pl-text-secondary)]">
-                    {t.behaviorProofsTitle}
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    {detailProofs.map(({ proof, verification }, idx) => (
-                      <div
-                        key={`${proof.label}-${idx}`}
-                        className="caption-5 rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface)] p-3"
-                      >
-                        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold text-[var(--pl-text-primary)]">
-                            {proof.label}
-                          </span>
-                          <span className="rounded-full border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2 py-0 text-[var(--pl-text-muted)]">
-                            {verification?.status === "source_exists"
-                              ? t.proofSourceExists
-                              : t.proofUnverifiedClaim}
-                          </span>
-                        </div>
-                        <pre className="workbench-scroll overflow-x-auto text-[var(--pl-text-secondary)] whitespace-pre-wrap break-words">
-                          {proof.after}
-                        </pre>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <OldRecords node={node} target={{ apiBase, locale }} t={t} />
 
               {/* Honesty Scan + Verify Command */}
               <div>
@@ -2346,7 +2237,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       onClick={onCopyPrompt}
                       className="motion-surface caption-4 text-[var(--pl-text-muted)] hover:text-[var(--pl-text-primary)]"
                     >
-                      {t.copyFeedbackLink}
+                      {copyLabel}
                     </button>
                   )}
                 </div>

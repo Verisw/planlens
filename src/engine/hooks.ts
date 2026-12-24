@@ -1,43 +1,24 @@
-import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
 import path from "node:path";
-import type { ReviewSubmissionEvent } from "../server/httpServer.js";
-import { getHeadSha, inspectGit } from "./gitInspector.js";
-import { matchGlob } from "./glob.js";
-import { atomicWriteJson, type EvidenceFile, type EvidenceRun } from "./schema.js";
-import { resolveTargetNodeIds } from "./verifier.js";
-import { loadBlueprintFromDisk, loadEvidenceFromDisk } from "./workspace.js";
-
-const MAX_OUTPUT_TAIL = 4096;
-
-export type TerminalName = "claude" | "cursor" | "codex" | "gemini";
-export type HookTarget = "auto" | TerminalName | "all";
-export type GateFormat = "auto" | "claude" | "cursor" | "gemini";
-
-const VERIFY_CMD_RE =
-  /(?:^|[;&|]\s*)(?:npm\s+(?:test|run\s+(?:test|build|smoke|lint|typecheck|check|verify))|npx\s+(?:vitest|jest|tsc|eslint|playwright)|yarn\s+(?:test|build|lint|typecheck)|pnpm\s+(?:test|build|lint|typecheck)|vitest\b|jest\b|pytest\b|go\s+test\b|cargo\s+test\b|mocha\b|tsc\b|bash\s+[^\n]*smoke_test\.sh|node\s+--test\b)/i;
-
-const NON_VERIFY_PREFIX_RE =
-  /^\s*(?:ls|cat|head|tail|pwd|echo|git\s+(?:status|log|diff|branch|rev-parse|show)|mkdir|rm|cp|mv|cd|curl|grep|rg|find)\b/i;
+import { hasFailed, isSameCommand, pickOwner } from "./attribution.js";
+import { type CodeState, type JudgedCode, readCode, readJudgedCode } from "./codeHash.js";
+import { appendEvidenceRuns, asStored } from "./evidenceStore.js";
+import { trackApproaches } from "./failedApproach.js";
+import { type GitSnapshot, getHeadSha, inspectGit } from "./gitInspector.js";
+import { noteDeclaredCommands } from "./knownCommands.js";
+import {
+  reportedCommandFromProjectRoot,
+  startedCommandFromProjectRoot,
+  toProjectPath,
+} from "./projectRoot.js";
+import type { ReconciledNode } from "./reconciler.js";
+import { findDispatch } from "./runners.js";
+import type { EvidenceRun } from "./schema.js";
+import { hidesExitCode, isVerificationCommand } from "./testCommand.js";
+import { addSharing, listChanged } from "./verifier.js";
+import { loadBlueprintFromDisk, loadWorkspaceSnapshot } from "./workspace.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function capOutputTail(text: string): string {
-  let tail = text.length > MAX_OUTPUT_TAIL ? text.slice(text.length - MAX_OUTPUT_TAIL) : text;
-  while (Buffer.byteLength(tail, "utf8") > MAX_OUTPUT_TAIL) {
-    tail = tail.slice(1);
-  }
-  return tail;
-}
-
-export function isVerificationCommand(cmd: string): boolean {
-  const trimmed = cmd.trim();
-  if (trimmed.length === 0) return false;
-  if (VERIFY_CMD_RE.test(trimmed)) return true;
-  if (NON_VERIFY_PREFIX_RE.test(trimmed)) return false;
-  return false;
 }
 
 export function parseHookPayload(rawStdin: string): Record<string, unknown> | null {
@@ -52,39 +33,96 @@ export function parseHookPayload(rawStdin: string): Record<string, unknown> | nu
 }
 
 export type ExtractedToolActivity =
-  | { kind: "edit"; filePath: string }
-  | {
-      kind: "verify";
-      cmd: string;
-      exitCode: number;
-      outputTail: string;
-    }
-  | { kind: "shell"; cmd: string }
+  | { kind: "edit"; filePaths: string[] }
+  | ({ kind: "verify"; cmd: string } & CommandResult)
+  /** `ranAs` is the command as seen from the project folder; missing if it ran in other code. */
+  | { kind: "shell"; cmd: string; ranAs?: string }
   | { kind: "notify"; message: string };
 
-function normalizeRelative(filePath: string, cwd: string): string {
-  const rel = path.isAbsolute(filePath) ? path.relative(cwd, filePath) : filePath;
-  return rel.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+/** Folders the host says the session was opened in, as opposed to where the agent is now. */
+export function listOpenedFolders(
+  payload: Record<string, unknown> | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  return [
+    env.CLAUDE_PROJECT_DIR,
+    env.GEMINI_PROJECT_DIR,
+    ...[payload?.workspacePaths, payload?.workspace_roots].flat(),
+  ].filter((folder): folder is string => typeof folder === "string" && folder.length > 0);
 }
 
-const FAILURE_OUTPUT_RE =
-  /(?:^|\n)\s*FAIL(?:ED)?\b|\b[1-9]\d*\s+failed\b|AssertionError|ERR_ASSERTION|Command exited with code [1-9]/i;
+/** Claude Code puts the shell back when a command leaves the workspace, so it ran in other code. */
+function ranOutsideWorkspace(payload: Record<string, unknown>): boolean {
+  const resp = payload.tool_response;
+  return [isRecord(resp) ? resp.stderr : undefined, payload.error].some(
+    (text) => typeof text === "string" && /(?:^|\n)Shell cwd was reset to /.test(text),
+  );
+}
 
-function extractExitCode(resp: unknown): number | null {
-  if (!isRecord(resp)) return null;
+/** As test runners write it. "Failed to fetch" at the start of a line is only a log. */
+const FAILURE_OUTPUT_RE = new RegExp(
+  [
+    String.raw`(?:^|\n)\s*(?:FAIL(?:ED)?\b(?! \(0\))|FAILURES!|[ℹ#] fail [1-9])`,
+    String.raw`\bFAIL \([1-9]|\bBUILD FAIL(?:ED|URE)\b|\bFail(?:ed|ures):\s*[1-9]`,
+    String.raw`\b[1-9]\d*\s+(?:failed|failing|failures?)\b`,
+    "AssertionError|ERR_ASSERTION|Command exited with code [1-9]",
+  ].join("|"),
+);
+
+function extractExitCode(resp: Record<string, unknown>): number | null {
   if (typeof resp.exit_code === "number") return resp.exit_code;
   if (typeof resp.exitCode === "number") return resp.exitCode;
   if (resp.interrupted === true) return 130;
-  if (resp.is_error === true) return 1;
-  const outputText = extractOutputText(resp);
-  if (outputText.length > 0 && FAILURE_OUTPUT_RE.test(outputText)) {
-    return 1;
+  return resp.is_error === true ? 1 : null;
+}
+
+function readReportedResult(resp: unknown): CommandResult | null {
+  const exitCode = isRecord(resp) ? extractExitCode(resp) : null;
+  return exitCode === null ? null : { exitCode, outputTail: extractOutputText(resp) };
+}
+
+/** For a command whose end nobody told. */
+function readSeenFailure(resp: unknown): CommandResult | null {
+  const outputTail = extractOutputText(resp);
+  return FAILURE_OUTPUT_RE.test(outputTail) ? { exitCode: 1, outputTail, isOnlySeen: true } : null;
+}
+
+/**
+ * Claude Code sends no exit code on success. Its contract is that PostToolUse follows a call that
+ * succeeded and PostToolUseFailure one that failed, so the event itself carries the result.
+ */
+function extractClaudeEventExitCode(
+  payload: Record<string, unknown>,
+  cmd: string,
+): CommandResult | null {
+  if (payload.hook_event_name === "PostToolUseFailure") {
+    const error = typeof payload.error === "string" ? payload.error : "";
+    const code = Number(/^(?:Error: )?Exit code (\d+)/.exec(error)?.[1] ?? 0);
+    if (code === 0 || payload.is_interrupt === true) return null;
+    if (!hidesExitCode(cmd)) return { exitCode: code, outputTail: error };
+    const isSeen = FAILURE_OUTPUT_RE.test(error);
+    return isSeen ? { exitCode: code, outputTail: error, isOnlySeen: true } : null;
+  }
+  if (payload.hook_event_name === "PostToolUse") {
+    const resp = payload.tool_response;
+    const input = isRecord(payload.tool_input) ? payload.tool_input : {};
+    if (
+      !isRecord(resp) ||
+      resp.interrupted !== false ||
+      resp.hiddenRunFailure !== undefined ||
+      resp.backgroundTaskId !== undefined ||
+      input.run_in_background === true ||
+      hidesExitCode(cmd)
+    ) {
+      return null;
+    }
+    return { exitCode: 0, outputTail: extractOutputText(resp) };
   }
   return null;
 }
 
 function extractOutputText(resp: unknown): string {
-  if (typeof resp === "string") return capOutputTail(resp);
+  if (typeof resp === "string") return resp;
   if (!isRecord(resp)) return "";
   const parts: string[] = [];
   if (typeof resp.stdout === "string" && resp.stdout.length > 0) {
@@ -93,16 +131,119 @@ function extractOutputText(resp: unknown): string {
   if (typeof resp.stderr === "string" && resp.stderr.length > 0) {
     parts.push(resp.stderr);
   }
-  if (parts.length > 0) return capOutputTail(parts.join("\n"));
-  if (typeof resp.output === "string") return capOutputTail(resp.output);
-  if (typeof resp.content === "string") return capOutputTail(resp.content);
+  if (parts.length > 0) return parts.join("\n");
+  if (typeof resp.output === "string") return resp.output;
+  if (typeof resp.content === "string") return resp.content;
   return "";
 }
 
-export function extractToolActivity(
+interface CommandResult {
+  exitCode: number;
+  outputTail: string;
+  /** Nobody said how it ended, but the output shows a failure. A pass is never taken from there. */
+  isOnlySeen?: true;
+}
+
+/** Trusts `exitCode` unless the command hides it; then only a failure visible in the output counts. */
+function resultOf(cmd: string, exitCode: number | null, output: string): CommandResult | null {
+  if (exitCode !== null && !hidesExitCode(cmd)) return { exitCode, outputTail: output };
+  if (!FAILURE_OUTPUT_RE.test(output)) return null;
+  return { exitCode: exitCode || 1, outputTail: output, isOnlySeen: true };
+}
+
+const GEMINI_FIELDS_RE =
+  /(?:(?:^|\n)(?:Error|Exit Code|Signal|Background PIDs|Process Group PGID): [^\n]*)+$/;
+
+/** Gemini CLI appends its own fields to the output and lists the exit code only on failure. */
+function readGeminiResult(cmd: string, llmContent: string): CommandResult | null {
+  const text = llmContent
+    .replace(/^\s*<untrusted_context>\n?/, "")
+    .replace(/\n?<\/untrusted_context>\s*$/, "")
+    .trimEnd();
+  const fields = GEMINI_FIELDS_RE.exec(text)?.[0] ?? "";
+  if (/(?:^|\n)(?:Error|Signal): /.test(fields)) return null;
+  const listed = /(?:^|\n)Exit Code: (-?\d+)/.exec(fields)?.[1];
+  // The process group is listed once a process really ran; without it, silence is not success.
+  const ran = /(?:^|\n)Process Group PGID: /.test(fields);
+  const output = text.slice(0, text.length - fields.length).replace(/^Output: /, "");
+  return resultOf(cmd, listed ? Number(listed) : ran ? 0 : null, output);
+}
+
+/** Antigravity states the exit code above the command's own output. */
+function readAntigravityResult(cmd: string, result: string): CommandResult | null {
+  const [header = "", ...rest] = result.split(/^Command output:\r?\n/m);
+  const code = /^Command exited with code (-?\d+)/m.exec(header)?.[1];
+  if (code === undefined) return null;
+  return resultOf(cmd, Number(code), rest.join("Command output:\n").trim());
+}
+
+/**
+ * Commands from terminals that report the folder a command was started in, unlike Claude Code,
+ * which reports the one it ended in. Undefined for every other payload.
+ */
+function readStartedCommand(
   payload: Record<string, unknown>,
   cwd: string,
+): { cmd: string; startedIn: string; result: CommandResult | null } | undefined {
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  if (isRecord(payload.toolCall)) {
+    const args = isRecord(payload.toolCall.args) ? payload.toolCall.args : {};
+    if (payload.toolCall.name !== "run_command") return undefined;
+    const cmd = text(args.CommandLine).trim();
+    const startedIn = path.resolve(cwd, text(args.Cwd));
+    return { cmd, startedIn, result: readAntigravityResult(cmd, text(payload.result)) };
+  }
+
+  const input = isRecord(payload.tool_input) ? payload.tool_input : {};
+  const response = payload.tool_response;
+  const cmd = text(input.command).trim();
+  if (
+    payload.tool_name === "run_shell_command" &&
+    isRecord(response) &&
+    typeof response.llmContent === "string"
+  ) {
+    const result = input.is_background === true ? null : readGeminiResult(cmd, response.llmContent);
+    return { cmd, startedIn: path.resolve(cwd, text(input.dir_path)), result };
+  }
+  // Codex uses Claude Code's names, but sends a turn id and plain text without an exit code.
+  if (payload.tool_name === "Bash" && typeof payload.turn_id === "string") {
+    const output = typeof response === "string" ? response : extractOutputText(response);
+    return { cmd, startedIn: cwd, result: resultOf(cmd, null, output) };
+  }
+  return undefined;
+}
+
+const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "edit_file", "write_file", "replace"]);
+
+/** Files named by the headers of a Codex patch; content lines always start with +, - or a space. */
+function listPatchedFiles(patch: string): string[] {
+  return [...patch.matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)].map(
+    (header) => header[1]!.trim(),
+  );
+}
+
+/** `cwd` is where the agent is now; paths and commands are returned as seen from `root`. */
+export function extractToolActivity(
+  payload: Record<string, unknown>,
+  root: string,
+  cwd = root,
+  projectCommands?: () => string[],
 ): ExtractedToolActivity | null {
+  const editOf = (...files: string[]): ExtractedToolActivity | null => {
+    const filePaths = files.flatMap((file) => (file && toProjectPath(file, cwd, root)) || []);
+    return filePaths.length > 0 ? { kind: "edit", filePaths: [...new Set(filePaths)] } : null;
+  };
+  const runOf = (
+    cmd: string,
+    seenFromRoot: string | null,
+    readResult: () => CommandResult | null,
+  ): ExtractedToolActivity => {
+    if (seenFromRoot === null) return { kind: "shell", cmd };
+    const result = isVerificationCommand(seenFromRoot, projectCommands) ? readResult() : null;
+    return result
+      ? { kind: "verify", cmd: seenFromRoot, ...result }
+      : { kind: "shell", cmd, ranAs: seenFromRoot };
+  };
   // 1. Codex CLI notify event
   if (payload.type === "agent-turn-complete") {
     const rawMsg =
@@ -121,74 +262,153 @@ export function extractToolActivity(
   // 2. Cursor hook events
   const eventName = typeof payload.hook_event_name === "string" ? payload.hook_event_name : "";
   if (eventName === "afterFileEdit") {
-    const rawPath = typeof payload.file_path === "string" ? payload.file_path : "";
-    if (rawPath.length === 0) return null;
-    return { kind: "edit", filePath: normalizeRelative(rawPath, cwd) };
+    return editOf(typeof payload.file_path === "string" ? payload.file_path : "");
   }
   if (eventName === "afterShellExecution") {
     const cmd = typeof payload.command === "string" ? payload.command.trim() : "";
     if (cmd.length === 0) return null;
-    if (isVerificationCommand(cmd)) {
-      const exitCode = extractExitCode(payload);
-      if (exitCode !== null) {
-        return {
-          kind: "verify",
-          cmd,
-          exitCode,
-          outputTail: extractOutputText(payload),
-        };
-      }
-    }
-    return { kind: "shell", cmd };
+    return runOf(
+      cmd,
+      reportedCommandFromProjectRoot(cmd, cwd, root),
+      () => readReportedResult(payload) ?? readSeenFailure(payload),
+    );
   }
 
-  // 3. Claude Code & Gemini CLI / Antigravity tool events
-  const toolName = typeof payload.tool_name === "string" ? payload.tool_name : "";
-  const toolInput = isRecord(payload.tool_input) ? payload.tool_input : {};
-  const toolResponse = payload.tool_response;
+  // 3. Tool events of Claude Code, Codex, Gemini CLI and Antigravity
+  const toolCall = isRecord(payload.toolCall) ? payload.toolCall : null;
+  const toolName = toolCall ? toolCall.name : payload.tool_name;
+  const rawInput = toolCall ? toolCall.args : payload.tool_input;
+  const toolInput = isRecord(rawInput) ? rawInput : {};
 
-  if (
-    toolName === "Edit" ||
-    toolName === "Write" ||
-    toolName === "MultiEdit" ||
-    toolName === "edit_file" ||
-    toolName === "write_file"
-  ) {
-    const rawPath =
-      typeof toolInput.file_path === "string"
-        ? toolInput.file_path
-        : typeof toolInput.path === "string"
-          ? toolInput.path
-          : typeof toolInput.Path === "string"
-            ? toolInput.Path
-            : "";
-    if (rawPath.length === 0) return null;
-    return { kind: "edit", filePath: normalizeRelative(rawPath, cwd) };
+  if (toolName === "apply_patch") {
+    return editOf(
+      ...listPatchedFiles(typeof toolInput.command === "string" ? toolInput.command : ""),
+    );
+  }
+  if (typeof toolName === "string" && EDIT_TOOLS.has(toolName)) {
+    const file = [toolInput.file_path, toolInput.path, toolInput.Path].find(
+      (value) => typeof value === "string",
+    );
+    return editOf(typeof file === "string" ? file : "");
+  }
+
+  const started = readStartedCommand(payload, cwd);
+  if (started) {
+    if (started.cmd.length === 0) return null;
+    return runOf(
+      started.cmd,
+      startedCommandFromProjectRoot(started.cmd, started.startedIn, root),
+      () => started.result,
+    );
   }
 
   if (toolName === "Bash" || toolName === "run_shell_command" || toolName === "run_command") {
-    const cmd =
-      typeof toolInput.command === "string"
-        ? toolInput.command.trim()
-        : typeof toolInput.CommandLine === "string"
-          ? toolInput.CommandLine.trim()
-          : "";
+    const rawCmd = toolInput.command ?? toolInput.CommandLine;
+    const cmd = typeof rawCmd === "string" ? rawCmd.trim() : "";
     if (cmd.length === 0) return null;
-    if (isVerificationCommand(cmd)) {
-      const exitCode = extractExitCode(toolResponse);
-      if (exitCode !== null) {
-        return {
-          kind: "verify",
-          cmd,
-          exitCode,
-          outputTail: extractOutputText(toolResponse),
-        };
-      }
-    }
-    return { kind: "shell", cmd };
+    if (ranOutsideWorkspace(payload)) return { kind: "shell", cmd };
+    return runOf(
+      cmd,
+      reportedCommandFromProjectRoot(cmd, cwd, root),
+      () =>
+        readReportedResult(payload.tool_response) ??
+        extractClaudeEventExitCode(payload, cmd) ??
+        readSeenFailure(payload.tool_response),
+    );
   }
 
   return null;
+}
+
+/** Commands the milestones name as their own checks; none when the blueprint cannot be read. */
+export function listVerifyCommands(root: string, planPath?: string): string[] {
+  try {
+    return loadBlueprintFromDisk(root, planPath).nodes.flatMap((node) => node.verifyCmd ?? []);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Call after a finished check: follows what was tried for the one milestone it is about, and
+ * returns that milestone. Best effort, since the result itself is already saved.
+ */
+export async function followUpCheck(params: {
+  root: string;
+  cmd: string;
+  exitCode: number;
+  output: string;
+  nodeId?: string;
+  planPath?: string;
+  locale: "zh" | "en";
+}): Promise<string | undefined> {
+  const { root, nodeId, cmd } = params;
+  try {
+    const { nodes, baseRef } = loadBlueprintFromDisk(root, params.planPath);
+    const open = nodes.filter((node) => !node.iterationId && !node.existing);
+    if (open.length === 0) return undefined;
+    let { files } = await inspectGit(root, "HEAD");
+    if (files.length === 0) files = (await inspectGit(root, baseRef)).files;
+    const owner = pickOwner(open, {
+      cmd,
+      nodeId,
+      dispatchedNodeId: findDispatch(root)?.request?.targetNodeId,
+      changedFiles: files.map((file) => file.path),
+    });
+    const node = open.find((item) => item.id === owner);
+    if (!node) return undefined;
+    await trackApproaches({ ...params, nodeId: node.id, expectedFiles: node.expectedFiles });
+    return node.id;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The milestones a command says something about that was run without naming one. Those whose check
+ * it is come first, then those that failed with this very command, and else a test is about the one
+ * milestone somebody works on: what was accepted, delivered or there before has nothing to do with it.
+ */
+async function findTested(
+  root: string,
+  params: {
+    cmd: string;
+    exitCode: number;
+    isOnlySeen?: boolean;
+    planPath?: string;
+    code?: CodeState;
+  },
+): Promise<{ nodeIds: Array<string | null>; git: GitSnapshot }> {
+  const { cmd, exitCode, isOnlySeen, planPath, code } = params;
+  const { nodes, git } = await loadWorkspaceSnapshot(root, { planPath, code });
+  const begun = nodes.filter(({ status }) => status !== "not_started");
+  const named = nodes.filter(({ verifyCmd }) => verifyCmd && isSameCommand(verifyCmd, cmd));
+  // A check that several share says nothing about those that nobody has begun.
+  const own = named.length > 1 ? named.filter((node) => begun.includes(node)) : named;
+  // It cannot pass on a branch without the work.
+  const isAbout = ({ checks }: ReconciledNode) => exitCode === 0 || checks.level !== "elsewhere";
+  const answer = (ids: string[]) => ({ nodeIds: ids.length > 0 ? ids : [null], git });
+  if (own.length > 0) return answer(own.filter(isAbout).map(({ id }) => id));
+
+  const stored = asStored(root, cmd);
+  const failed = begun.filter(
+    ({ latestEvidence: run }) => run && hasFailed(run) && isSameCommand(run.cmd, stored),
+  );
+  if (failed.length > 0) return answer(failed.map(({ id }) => id));
+  if (!isVerificationCommand(cmd)) return answer([]);
+  const open = begun.filter(
+    ({ humanState }) => humanState !== "human_accepted" && humanState !== "existing",
+  );
+  const id = pickOwner(open, {
+    cmd,
+    dispatchedNodeId: findDispatch(root)?.request?.targetNodeId,
+    changedFiles: git.files.map((file) => file.path),
+  });
+  const owner = open.find((node) => node.id === id);
+  // A check of its own runs again by itself. Without one, only a pass could take the failure back,
+  // and where only the output tells how it went no pass is ever noted.
+  const isForGood = isOnlySeen === true && !owner?.verifyCmd;
+  return answer(owner && !isForGood ? [owner.id] : []);
 }
 
 export async function appendEvidenceRecord(params: {
@@ -197,27 +417,24 @@ export async function appendEvidenceRecord(params: {
   exitCode: number;
   durationMs: number;
   outputTail: string;
+  isOnlySeen?: boolean;
+  /** Whoever ran it said so. Without this and `allChanged`, it has to be found out. */
   nodeId?: string;
   allChanged?: boolean;
   planPath?: string;
+  /** What the command judged, if it was watched; otherwise the files as they are now. */
+  code?: JudgedCode & { treeHash?: string };
 }): Promise<EvidenceRun[]> {
-  const { cwd, cmd, exitCode, durationMs, outputTail } = params;
-  const blueprint = loadBlueprintFromDisk(cwd, params.planPath);
-
-  let targetNodeIds: Array<string | null>;
-  if (params.allChanged && (!params.nodeId || params.nodeId.trim().length === 0)) {
-    const git = await inspectGit(cwd, blueprint.baseRef);
-    const matched = blueprint.nodes
-      .filter((node) =>
-        git.files.some((file) =>
-          node.expectedFiles.some((pattern) => matchGlob(pattern, file.path)),
-        ),
-      )
-      .map((node) => node.id);
-    targetNodeIds = matched.length === 0 ? [null] : matched;
-  } else {
-    targetNodeIds = resolveTargetNodeIds(blueprint, cmd, params.nodeId);
-  }
+  const { cwd, cmd, exitCode, isOnlySeen, durationMs, outputTail, allChanged, planPath } = params;
+  const blueprint = loadBlueprintFromDisk(cwd, planPath);
+  const nodeId = params.nodeId?.trim();
+  // Any file can be the reason for a failure. A pass of its own check tells where the work is.
+  const isOwn = blueprint.nodes.some(({ verifyCmd = "" }) => isSameCommand(verifyCmd, cmd));
+  const code = !params.code && (exitCode !== 0 || isOwn) ? await readCode(cwd) : undefined;
+  const said = nodeId ? [nodeId] : allChanged ? await listChanged(cwd, planPath) : undefined;
+  const { nodeIds, git } = said
+    ? { nodeIds: await addSharing(cwd, blueprint, cmd, said, planPath), git: undefined }
+    : await findTested(cwd, { cmd, exitCode, isOnlySeen, planPath, code });
 
   let gitHead: string | undefined;
   try {
@@ -227,376 +444,23 @@ export async function appendEvidenceRecord(params: {
     gitHead = undefined;
   }
 
-  const finishedAt = new Date().toISOString();
-  const baseId = `${Date.now()}-${randomBytes(4).toString("hex")}`;
-  const capped = capOutputTail(outputTail);
-
-  const newRuns: EvidenceRun[] = targetNodeIds.map((targetId, idx) => {
-    const run: EvidenceRun = {
-      id: targetNodeIds.length === 1 ? baseId : `${baseId}-${idx}`,
-      cmd,
-      exitCode,
-      durationMs: Math.max(0, Math.round(durationMs)),
-      finishedAt,
-      outputTail: capped,
-    };
-    if (targetId !== null && targetId !== undefined) {
-      run.nodeId = targetId;
-    }
-    if (gitHead) {
-      run.gitHead = gitHead;
-    }
-    return run;
+  noteDeclaredCommands(
+    cwd,
+    cmd,
+    blueprint.nodes.flatMap((node) => node.verifyCmd ?? []),
+    // A hook is not told how long the command took.
+    durationMs > 0 ? durationMs : undefined,
+  );
+  const judged = params.code ?? (await readJudgedCode(cwd, blueprint, nodeIds, { git, code }));
+  return appendEvidenceRuns({
+    ...judged,
+    root: cwd,
+    planPath,
+    nodeIds,
+    cmd,
+    exitCode,
+    durationMs,
+    output: outputTail,
+    gitHead,
   });
-
-  const existing: EvidenceFile = loadEvidenceFromDisk(cwd);
-  const evidencePath = path.join(cwd, ".planlens", "evidence.json");
-  atomicWriteJson(evidencePath, {
-    runs: [...existing.runs, ...newRuns],
-  });
-
-  return newRuns;
-}
-
-export function resolveGateFormat(
-  format: GateFormat,
-  stdinPayload?: Record<string, unknown> | null,
-): "claude" | "cursor" | "gemini" {
-  if (format !== "auto") return format;
-  if (stdinPayload) {
-    if (
-      typeof stdinPayload.cursor_version === "string" ||
-      typeof stdinPayload.conversation_id === "string"
-    ) {
-      return "cursor";
-    }
-    if (
-      typeof stdinPayload.hook_event_name === "string" &&
-      /^(?:Before|After)/.test(stdinPayload.hook_event_name)
-    ) {
-      return "gemini";
-    }
-  }
-  return "claude";
-}
-
-export type GatePhase = "approved" | "pre_impl" | "post_impl_rework";
-
-export function resolveGatePhase(submission: ReviewSubmissionEvent): GatePhase {
-  if (submission.overallStatus === "approved") {
-    return "approved";
-  }
-  const hasReworkSignoff =
-    submission.review.nodeSignoffs?.some((s) => s.action === "rework") ?? false;
-  if (hasReworkSignoff || (submission.summary.needsReworkCount ?? 0) > 0) {
-    return "post_impl_rework";
-  }
-  return "pre_impl";
-}
-
-export function formatGateHookOutput(
-  submission: ReviewSubmissionEvent,
-  format: GateFormat = "claude",
-  stdinPayload?: Record<string, unknown> | null,
-):
-  | { continue: true; systemMessage: string; phase: GatePhase }
-  | { decision: "block"; reason: string; phase: GatePhase }
-  | { permission: "allow"; phase: GatePhase }
-  | { permission: "deny"; userMessage: string; agentMessage: string; phase: GatePhase }
-  | { decision: "allow"; phase: GatePhase }
-  | { decision: "deny"; reason: string; phase: GatePhase } {
-  const resolved = resolveGateFormat(format, stdinPayload);
-  const approved = submission.overallStatus === "approved";
-  const phase = resolveGatePhase(submission);
-  const text = submission.feedbackMarkdown.trim() || "PlanLens review approved.";
-
-  if (resolved === "cursor") {
-    if (approved) {
-      return { permission: "allow", phase };
-    }
-    return {
-      permission: "deny",
-      userMessage:
-        phase === "post_impl_rework"
-          ? "PlanLens requested rework"
-          : "PlanLens review requested changes",
-      agentMessage: text,
-      phase,
-    };
-  }
-
-  if (resolved === "gemini") {
-    if (approved) {
-      return { decision: "allow", phase };
-    }
-    return { decision: "deny", reason: text, phase };
-  }
-
-  if (approved) {
-    return { continue: true, systemMessage: text, phase };
-  }
-  return { decision: "block", reason: text, phase };
-}
-
-export function generateClaudeHooksConfig(commandPrefix = "npx planlens"): {
-  hooks: {
-    PostToolUse: Array<{
-      matcher: string;
-      hooks: Array<{ type: "command"; command: string }>;
-    }>;
-    PreToolUse: Array<{
-      matcher: string;
-      hooks: Array<{ type: "command"; command: string }>;
-    }>;
-  };
-} {
-  return {
-    hooks: {
-      PostToolUse: [
-        {
-          matcher: "Edit|Write|MultiEdit|Bash",
-          hooks: [
-            {
-              type: "command",
-              command: `${commandPrefix} hook post-tool`,
-            },
-          ],
-        },
-      ],
-      PreToolUse: [
-        {
-          matcher: "ExitPlanMode",
-          hooks: [
-            {
-              type: "command",
-              command: `${commandPrefix} hook gate`,
-            },
-          ],
-        },
-      ],
-    },
-  };
-}
-
-function hasCommand(entries: unknown[], cmd: string): boolean {
-  for (const entry of entries) {
-    if (!isRecord(entry)) continue;
-    if (entry.command === cmd) return true;
-    if (Array.isArray(entry.hooks)) {
-      for (const h of entry.hooks) {
-        if (isRecord(h) && h.command === cmd) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
-export function mergeClaudeHooksConfig(
-  existing: Record<string, unknown>,
-  generated: ReturnType<typeof generateClaudeHooksConfig>,
-): Record<string, unknown> {
-  const existingHooks = isRecord(existing.hooks) ? { ...existing.hooks } : {};
-
-  for (const eventName of ["PostToolUse", "PreToolUse"] as const) {
-    const currentList = Array.isArray(existingHooks[eventName])
-      ? [...(existingHooks[eventName] as unknown[])]
-      : [];
-    for (const genEntry of generated.hooks[eventName]) {
-      const cmd = genEntry.hooks[0]?.command ?? "";
-      if (cmd && !hasCommand(currentList, cmd)) {
-        currentList.push(genEntry);
-      }
-    }
-    existingHooks[eventName] = currentList;
-  }
-
-  return {
-    ...existing,
-    hooks: existingHooks,
-  };
-}
-
-export function generateCursorHooksConfig(commandPrefix = "npx planlens"): {
-  version: 1;
-  hooks: {
-    afterFileEdit: Array<{ command: string }>;
-    afterShellExecution: Array<{ command: string }>;
-  };
-} {
-  return {
-    version: 1,
-    hooks: {
-      afterFileEdit: [{ command: `${commandPrefix} hook post-tool` }],
-      afterShellExecution: [{ command: `${commandPrefix} hook post-tool` }],
-    },
-  };
-}
-
-export function mergeCursorHooksConfig(
-  existing: Record<string, unknown>,
-  generated: ReturnType<typeof generateCursorHooksConfig>,
-): Record<string, unknown> {
-  const existingHooks = isRecord(existing.hooks) ? { ...existing.hooks } : {};
-
-  for (const eventName of ["afterFileEdit", "afterShellExecution"] as const) {
-    const currentList = Array.isArray(existingHooks[eventName])
-      ? [...(existingHooks[eventName] as unknown[])]
-      : [];
-    for (const genEntry of generated.hooks[eventName]) {
-      if (!hasCommand(currentList, genEntry.command)) {
-        currentList.push(genEntry);
-      }
-    }
-    existingHooks[eventName] = currentList;
-  }
-
-  return {
-    ...existing,
-    version: typeof existing.version === "number" ? existing.version : 1,
-    hooks: existingHooks,
-  };
-}
-
-export function generateGeminiHooksConfig(commandPrefix = "npx planlens"): {
-  hooks: {
-    AfterTool: Array<{
-      matcher: string;
-      hooks: Array<{ type: "command"; command: string }>;
-    }>;
-    BeforeTool: Array<{
-      matcher: string;
-      hooks: Array<{ type: "command"; command: string }>;
-    }>;
-  };
-} {
-  return {
-    hooks: {
-      AfterTool: [
-        {
-          matcher: "edit_file|write_file|run_shell_command|run_command",
-          hooks: [
-            {
-              type: "command",
-              command: `${commandPrefix} hook post-tool`,
-            },
-          ],
-        },
-      ],
-      BeforeTool: [
-        {
-          matcher: "exit_plan_mode",
-          hooks: [
-            {
-              type: "command",
-              command: `${commandPrefix} hook gate --format gemini`,
-            },
-          ],
-        },
-      ],
-    },
-  };
-}
-
-export function mergeGeminiHooksConfig(
-  existing: Record<string, unknown>,
-  generated: ReturnType<typeof generateGeminiHooksConfig>,
-): Record<string, unknown> {
-  const existingHooks = isRecord(existing.hooks) ? { ...existing.hooks } : {};
-
-  for (const eventName of ["AfterTool", "BeforeTool"] as const) {
-    const currentList = Array.isArray(existingHooks[eventName])
-      ? [...(existingHooks[eventName] as unknown[])]
-      : [];
-    for (const genEntry of generated.hooks[eventName]) {
-      const cmd = genEntry.hooks[0]?.command ?? "";
-      if (cmd && !hasCommand(currentList, cmd)) {
-        currentList.push(genEntry);
-      }
-    }
-    existingHooks[eventName] = currentList;
-  }
-
-  return {
-    ...existing,
-    hooks: existingHooks,
-  };
-}
-
-const PLANLENS_BLOCK_START = "<!-- planlens:start -->";
-const PLANLENS_BLOCK_END = "<!-- planlens:end -->";
-
-export function generateCodexAgentsBlock(commandPrefix = "npx planlens"): string {
-  return [
-    PLANLENS_BLOCK_START,
-    "## PlanLens Local Review & Verification Workbench",
-    "",
-    "- When pausing for human plan approval, run `" +
-      commandPrefix +
-      " wait` (receives browser confirmation directly on stdout, zero copy-paste).",
-    "- Wrap test/build commands with `" +
-      commandPrefix +
-      " run --all-changed -- <cmd>` to stream output live and record objective evidence in `.planlens/evidence.json`.",
-    "- Optional: write a concise `.planlens/blueprint.json` (1-sentence summary, concrete Before/After example, genuine unspoken assumptions only).",
-    PLANLENS_BLOCK_END,
-  ].join("\n");
-}
-
-export function mergeAgentsMd(existingText: string, block: string): string {
-  const startIdx = existingText.indexOf(PLANLENS_BLOCK_START);
-  const endIdx = existingText.indexOf(PLANLENS_BLOCK_END);
-  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-    const before = existingText.slice(0, startIdx).trimEnd();
-    const after = existingText.slice(endIdx + PLANLENS_BLOCK_END.length).trimStart();
-    const parts = [before, block, after].filter((p) => p.length > 0);
-    return `${parts.join("\n\n")}\n`;
-  }
-  const trimmed = existingText.trimEnd();
-  if (trimmed.length === 0) {
-    return `${block}\n`;
-  }
-  return `${trimmed}\n\n${block}\n`;
-}
-
-export function generateCodexConfigTomlSnippet(commandPrefix = "npx planlens"): string {
-  const parts = commandPrefix.trim().split(/\s+/).filter(Boolean);
-  const notifyArray = [...parts, "hook", "notify"];
-  return `notify = ${JSON.stringify(notifyArray)}`;
-}
-
-function binaryInPath(binName: string): boolean {
-  const pathEnv = process.env.PATH ?? "";
-  if (pathEnv.length === 0) return false;
-  const dirs = pathEnv.split(path.delimiter);
-  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
-  for (const dir of dirs) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      try {
-        if (existsSync(path.join(dir, `${binName}${ext}`))) {
-          return true;
-        }
-      } catch {
-        // Ignore inaccessible PATH entry
-      }
-    }
-  }
-  return false;
-}
-
-export function detectInstalledTerminals(cwd: string): TerminalName[] {
-  const checks: Array<{ name: TerminalName; dir: string; bin: string }> = [
-    { name: "claude", dir: ".claude", bin: "claude" },
-    { name: "cursor", dir: ".cursor", bin: "cursor" },
-    { name: "codex", dir: ".codex", bin: "codex" },
-    { name: "gemini", dir: ".gemini", bin: "gemini" },
-  ];
-  const detected: TerminalName[] = [];
-  for (const item of checks) {
-    if (existsSync(path.join(cwd, item.dir)) || binaryInPath(item.bin)) {
-      detected.push(item.name);
-    }
-  }
-  return detected;
 }

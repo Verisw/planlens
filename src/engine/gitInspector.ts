@@ -42,11 +42,11 @@ function normalizeRepoPath(filePath: string): string {
   return filePath.replace(/\\/g, "/");
 }
 
-function resolveSafePath(cwd: string, filePath: string): string | null {
+export function resolveSafePath(cwd: string, filePath: string): string | null {
   const root = path.resolve(cwd);
   const resolved = path.resolve(root, filePath);
   const rel = path.relative(root, resolved);
-  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     return null;
   }
   return resolved;
@@ -265,79 +265,122 @@ export async function inspectGit(cwd: string, baseRef?: string): Promise<GitSnap
   };
 }
 
-export async function getAddedLines(
-  cwd: string,
-  filePath: string,
-  baseRef: string,
-  isUntracked: boolean,
-): Promise<Array<{ line: number; text: string }>> {
-  const normalizedPath = normalizeRepoPath(filePath);
+export interface AddedLine {
+  line: number;
+  text: string;
+}
 
-  if (isUntracked) {
-    const fullPath = resolveSafePath(cwd, normalizedPath);
-    if (!fullPath) return [];
-    try {
-      const buf = await readFile(fullPath);
-      if (isBinaryBuffer(buf)) return [];
-      return splitContentLines(buf.toString("utf8")).map((text, idx) => ({
-        line: idx + 1,
-        text,
-      }));
-    } catch {
-      return [];
+/** Enough to keep the number of git runs low, and the command line short. */
+const FILES_PER_DIFF = 500;
+
+/** Reads by the counts in each hunk header, since an added line may itself look like a header. */
+function parseAddedLines(diff: string): Map<string, AddedLine[]> {
+  const byFile = new Map<string, AddedLine[]>();
+  let added: AddedLine[] = [];
+  let removedLeft = 0;
+  let addedLeft = 0;
+  let line = 0;
+  for (const raw of diff.split("\n")) {
+    if (addedLeft > 0 && raw.startsWith("+")) {
+      added.push({ line, text: raw.slice(1).replace(/\r$/, "") });
+      line += 1;
+      addedLeft -= 1;
+      continue;
+    }
+    if (removedLeft > 0 && raw.startsWith("-")) {
+      removedLeft -= 1;
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(raw);
+    if (hunk) {
+      removedLeft = Number(hunk[1] ?? 1);
+      line = Number(hunk[2]);
+      addedLeft = Number(hunk[3] ?? 1);
+    } else if (raw.startsWith("+++ b/")) {
+      added = [];
+      // Git ends a name that holds a space with a tab.
+      byFile.set(raw.slice("+++ b/".length).replace(/\t$/, ""), added);
     }
   }
+  return byFile;
+}
 
-  const { effectiveBaseRef } = normalizeBaseRef(baseRef);
-  if (effectiveBaseRef.startsWith("-")) return [];
-
-  let diffOut: string;
+async function diffAddedLines(
+  cwd: string,
+  paths: string[],
+  baseRef: string,
+): Promise<Map<string, AddedLine[]>> {
   try {
-    diffOut = await execGit(cwd, [
+    const diff = await execGit(cwd, [
+      "--literal-pathspecs",
       "diff",
       "--relative",
       "--no-color",
       "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      // The user's git settings must not change the format that is read here.
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "--submodule=short",
+      "--inter-hunk-context=0",
       "-U0",
-      effectiveBaseRef,
+      baseRef,
       "--",
-      normalizedPath,
+      ...paths,
     ]);
+    return parseAddedLines(diff);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || paths.length === 1) return new Map();
+    const half = Math.ceil(paths.length / 2);
+    return new Map([
+      ...(await diffAddedLines(cwd, paths.slice(0, half), baseRef)),
+      ...(await diffAddedLines(cwd, paths.slice(half), baseRef)),
+    ]);
+  }
+}
+
+/**
+ * The added lines of every changed file that has any, in the order of `files`. One git run covers
+ * many files: with a run for each, a thousand changed files took longer than a session start may.
+ */
+export async function readAddedLines(
+  cwd: string,
+  files: ReadonlyArray<Pick<ChangedFileInfo, "path" | "status">>,
+  baseRef: string,
+): Promise<Map<string, AddedLine[]>> {
+  const { effectiveBaseRef } = normalizeBaseRef(baseRef);
+  const tracked = files
+    .filter(({ status }) => status === "added" || status === "modified")
+    .map((file) => file.path);
+  const found = new Map<string, AddedLine[]>();
+  if (!effectiveBaseRef.startsWith("-")) {
+    for (let i = 0; i < tracked.length; i += FILES_PER_DIFF) {
+      const batch = tracked.slice(i, i + FILES_PER_DIFF);
+      for (const [file, lines] of await diffAddedLines(cwd, batch, effectiveBaseRef)) {
+        found.set(file, lines);
+      }
+    }
+  }
+  const result = new Map<string, AddedLine[]>();
+  for (const { path: file, status } of files) {
+    const lines = status === "untracked" ? await readAllLines(cwd, file) : found.get(file);
+    if (lines && lines.length > 0) result.set(file, lines);
+  }
+  return result;
+}
+
+async function readAllLines(cwd: string, file: string): Promise<AddedLine[]> {
+  const fullPath = resolveSafePath(cwd, file);
+  if (!fullPath) return [];
+  try {
+    const buf = await readFile(fullPath);
+    if (isBinaryBuffer(buf)) return [];
+    return splitContentLines(buf.toString("utf8")).map((text, i) => ({ line: i + 1, text }));
   } catch {
     return [];
   }
-
-  const added: Array<{ line: number; text: string }> = [];
-  let inHunk = false;
-  let newLine = 0;
-
-  for (const rawLine of diffOut.split("\n")) {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-
-    if (line.startsWith("diff --git ")) {
-      inHunk = false;
-      continue;
-    }
-
-    const hunkMatch = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunkMatch) {
-      inHunk = true;
-      newLine = Number.parseInt(hunkMatch[1], 10);
-      continue;
-    }
-
-    if (!inHunk) continue;
-
-    if (line.startsWith("+")) {
-      added.push({ line: newLine, text: line.slice(1) });
-      newLine += 1;
-    } else if (line.startsWith(" ")) {
-      newLine += 1;
-    }
-    // Deletions ("-") and "\ No newline at end of file" do not advance newLine.
-  }
-
-  return added;
 }
 
 export async function getFileDiff(cwd: string, filePath: string, baseRef: string): Promise<string> {
@@ -374,7 +417,7 @@ export async function getFileDiff(cwd: string, filePath: string, baseRef: string
       `@@ -0,0 +${lines.length === 0 ? "0,0" : `1,${lines.length}`} @@`,
     ];
     const body = lines.map((text) => `+${text}`);
-    return [...header, ...body].join("\n") + "\n";
+    return `${[...header, ...body].join("\n")}\n`;
   }
 
   const { effectiveBaseRef } = normalizeBaseRef(baseRef);

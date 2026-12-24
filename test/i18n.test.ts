@@ -1,18 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { createDemoSnapshot } from "../src/engine/demoData.js";
+import { FINDING_TEXTS } from "../src/engine/findingTexts.js";
 import {
+  buildMapPrompt,
   buildNodeDispatchPrompt,
   buildRequirementPrompt,
-  buildSynthesizeBlueprintPrompt,
   inferRequirementRelation,
   listAvailableRunners,
 } from "../src/engine/runners.js";
+import { planlensCommand } from "../src/engine/selfCommand.js";
 import {
   DEMO_DEFAULT_GENERAL_NOTES_EN,
   DEMO_ZH_OVERLAY,
   getDemoAssumptionStatement,
-  getDemoBlueprintTitle,
+  getDemoBlueprintText,
   getDemoEdgeLabel,
+  getDemoExamples,
   getDemoGeneralNotes,
   getDemoNodeSummary,
   getDemoNodeTitle,
@@ -34,6 +37,32 @@ describe("i18n", () => {
       expect(typeof zhVal).toBe("string");
       expect(enVal.trim().length, `en.${key} must be non-empty`).toBeGreaterThan(0);
       expect(zhVal.trim().length, `zh.${key} must be non-empty`).toBeGreaterThan(0);
+    }
+  });
+
+  const allTexts = (locale: "en" | "zh"): string[] => [
+    ...Object.values(MESSAGES[locale]),
+    ...Object.values(FINDING_TEXTS[locale]).flat(),
+  ];
+
+  it("uses no word that only somebody who writes PlanLens would know", () => {
+    const inside = /baseRef|verifyCmd|expectedFiles|\bHEAD\b|\b[Dd]iff\b/;
+    const words = {
+      zh: /兵团|舰队|蓝图|节点|漂移|幻觉|诚信|诚实|验真|落盘|基线|假设|派单|契约|\b[Aa]gent\b/,
+      en: /[Ff]leet|[Bb]lueprint|\b[Nn]odes?\b|[Dd]rift|[Hh]onesty|[Hh]allucinat|[Aa]ssumption|\b[Aa]gents?\b/,
+    };
+    for (const locale of ["zh", "en"] as const) {
+      const strange = (text: string) => inside.test(text) || words[locale].test(text);
+      expect(allTexts(locale).filter(strange)).toEqual([]);
+    }
+  });
+
+  it("sends nobody to a button or a place that does not exist", () => {
+    for (const locale of ["zh", "en"] as const) {
+      const names = new Set(allTexts(locale).map((text) => text.replace(/[\s:：]+$/, "")));
+      const quoted = allTexts(locale).flatMap((text) => text.match(/(?<=“)[^”{}]+(?=”)/g) ?? []);
+      expect(quoted).not.toEqual([]);
+      expect(quoted.filter((name) => !names.has(name))).toEqual([]);
     }
   });
 
@@ -79,11 +108,13 @@ describe("i18n", () => {
   it("covers every built-in demo string in DEMO_ZH_OVERLAY", () => {
     const snapshot = createDemoSnapshot();
 
-    expect(DEMO_ZH_OVERLAY.blueprintTitlesByEn[snapshot.blueprint.title]).toBeTruthy();
-    expect(getDemoBlueprintTitle(snapshot.blueprint.title, true, "zh")).toBe(
+    for (const text of [snapshot.blueprint.title, snapshot.blueprint.goal!]) {
+      expect(DEMO_ZH_OVERLAY.blueprintTexts[text]).toBeTruthy();
+    }
+    expect(getDemoBlueprintText(snapshot.blueprint.title, true, "zh")).toBe(
       DEMO_ZH_OVERLAY.blueprintTitle,
     );
-    expect(getDemoBlueprintTitle(snapshot.blueprint.title, false, "zh")).toBe(
+    expect(getDemoBlueprintText(snapshot.blueprint.title, false, "zh")).toBe(
       snapshot.blueprint.title,
     );
 
@@ -118,6 +149,14 @@ describe("i18n", () => {
       expect(edgeZh, `missing edge overlay for "${edge.label}"`).toBeTruthy();
       expect(getDemoEdgeLabel(edge.label, true, "zh")).toBe(edgeZh);
       expect(getDemoEdgeLabel(edge.label, true, "en")).toBe(edge.label);
+    }
+
+    for (const example of getDemoExamples(snapshot.examples ?? [], true, "zh")) {
+      const { title, result, caught, blocked, proposal } = example;
+      const explained = [result, caught, blocked, proposal?.result].map((run) => run?.explanation);
+      for (const text of [title, proposal?.title, proposal?.quote, ...explained]) {
+        if (text) expect(text, `missing example overlay for "${text}"`).toMatch(/[\u4e00-\u9fff]/);
+      }
     }
 
     expect(snapshot.review?.generalNotes).toBe(DEMO_DEFAULT_GENERAL_NOTES_EN);
@@ -159,7 +198,10 @@ describe("i18n", () => {
     expect(cjkRe.test(rel.label)).toBe(false);
     expect(cjkRe.test(rel.rationale)).toBe(false);
 
+    // Prompts quote this checkout's path, which may itself contain CJK folder names.
+    const withoutInstallPath = (text: string) => text.replaceAll(planlensCommand(), "planlens");
     const reqPrompt = buildRequirementPrompt({
+      projectRoot: "/tmp/sample-app",
       blueprint,
       locale: "en",
       request: {
@@ -174,9 +216,10 @@ describe("i18n", () => {
         updatedAt: "2026-12-20T00:00:00.000Z",
       },
     });
-    expect(cjkRe.test(reqPrompt)).toBe(false);
+    expect(cjkRe.test(withoutInstallPath(reqPrompt))).toBe(false);
 
     const dispatchPrompt = buildNodeDispatchPrompt({
+      projectRoot: "/tmp/sample-app",
       blueprint,
       locale: "en",
       node: {
@@ -187,16 +230,14 @@ describe("i18n", () => {
         verifyCmd: "npm test",
       },
     });
-    expect(cjkRe.test(dispatchPrompt)).toBe(false);
+    expect(cjkRe.test(withoutInstallPath(dispatchPrompt))).toBe(false);
 
-    const synthPrompt = buildSynthesizeBlueprintPrompt({
-      cwd: "/tmp/sample-app",
-      blueprint,
-      changedFiles: ["src/auth.ts"],
+    const mapPrompt = buildMapPrompt({
+      projectRoot: "/tmp/sample-app",
       headSha: "def5678",
-      baseRef: "abc1234",
+      nodes: blueprint.nodes,
       locale: "en",
     });
-    expect(cjkRe.test(synthPrompt)).toBe(false);
+    expect(cjkRe.test(withoutInstallPath(mapPrompt))).toBe(false);
   });
 });

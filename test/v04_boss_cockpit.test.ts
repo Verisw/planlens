@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { validateBlueprint } from "../src/engine/schema.js";
 import { startServer } from "../src/server/httpServer.js";
 
 const tempDirs: string[] = [];
@@ -43,80 +42,6 @@ afterEach(() => {
 });
 
 describe("planlens v0.4 boss cockpit", () => {
-  it("validates tryIt schema and executes POST /api/try-it safely with stdin & env", async () => {
-    const dir = makeTempDir("planlens-v04-tryit-");
-    const baseSha = initRepo(dir);
-    const bp = {
-      version: "1",
-      title: "Try-It Repo",
-      baseRef: baseSha,
-      nodes: [
-        {
-          id: "n-calc",
-          title: "Calc",
-          summary: "Echoes stdin and env",
-          expectedFiles: ["src/index.ts"],
-          tryIt: {
-            label: "Try Echo",
-            description: "Runs real script with input",
-            cmd: `node -e 'const fs=require("fs"); const s=fs.readFileSync(0,"utf8"); console.log(JSON.stringify({stdin:s, env:process.env.PLANLENS_TRY_INPUT}));'`,
-            presets: [{ label: "Sample", input: '{"x":42}', expectedHint: "x=42" }],
-          },
-        },
-      ],
-      edges: [],
-    };
-    expect(() => validateBlueprint(bp)).not.toThrow();
-
-    mkdirSync(path.join(dir, ".planlens"), { recursive: true });
-    writeFileSync(path.join(dir, ".planlens", "blueprint.json"), JSON.stringify(bp, null, 2));
-
-    const server = await startServer({ cwd: dir, port: 0 });
-    try {
-      // Rejects arbitrary client cmd
-      const badRes = await fetch(`${server.url}/api/try-it`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nodeId: "n-calc", cmd: "whoami" }),
-      });
-      expect(badRes.status).toBe(400);
-
-      // Runs declared tryIt cmd with stdin + PLANLENS_TRY_INPUT
-      const okRes = await fetch(`${server.url}/api/try-it`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nodeId: "n-calc", input: '{"x":99}' }),
-      });
-      expect(okRes.status).toBe(200);
-      const data = (await okRes.json()) as {
-        exitCode: number;
-        stdout: string;
-        durationMs: number;
-      };
-      expect(data.exitCode).toBe(0);
-      expect(JSON.parse(data.stdout)).toEqual({
-        stdin: '{"x":99}',
-        env: '{"x":99}',
-      });
-      expect(data.durationMs).toBeGreaterThanOrEqual(0);
-    } finally {
-      await server.close();
-    }
-
-    // Readonly blocks POST /api/try-it with 403
-    const roServer = await startServer({ cwd: dir, port: 0, readonly: true });
-    try {
-      const roRes = await fetch(`${roServer.url}/api/try-it`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nodeId: "n-calc", input: "x" }),
-      });
-      expect(roRes.status).toBe(403);
-    } finally {
-      await roServer.close();
-    }
-  });
-
   it("registers multiple live worktrees in fleet registry, sorts urgent first, and unregisters on close", async () => {
     const regDir = makeTempDir("planlens-v04-reg-");
     process.env.PLANLENS_REGISTRY_PATH = path.join(regDir, "registry.json");

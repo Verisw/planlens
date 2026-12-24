@@ -76,10 +76,10 @@ function classifyFileRole(filePath: string, locale: "zh" | "en"): string {
     lower === "skill.md" ||
     lower.endsWith("manifest.toml")
   ) {
-    return isZh ? "Agent / 项目规范文档" : "Agent / project rules doc";
+    return isZh ? "给 AI 看的规则" : "Rules for the AI";
   }
   if (/(^|\/)(test|tests|__tests__)\//.test(norm) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(lower)) {
-    return isZh ? "自动化测试文件" : "Automated test file";
+    return isZh ? "测试" : "Test";
   }
   if (
     lower === "package.json" ||
@@ -88,34 +88,21 @@ function classifyFileRole(filePath: string, locale: "zh" | "en"): string {
     /^tsconfig.*\.json$/.test(lower) ||
     /\.(toml|ya?ml)$/.test(lower)
   ) {
-    return isZh ? "依赖 / 项目配置" : "Config / dependency file";
+    return isZh ? "项目设置" : "Project settings";
   }
   if (/\.(css|scss|html)$/.test(lower)) {
-    return isZh ? "样式 / 页面入口" : "Styles / page entry";
+    return isZh ? "页面样式" : "Page styles";
   }
   if (/\.(tsx|jsx)$/.test(lower) || (/(^|\/)ui\//.test(norm) && /\.[cm]?[jt]s$/.test(lower))) {
-    return isZh ? "前端界面组件" : "Frontend UI component";
+    return isZh ? "界面" : "User interface";
   }
   if (/\.(md|mdx|txt|rst)$/.test(lower)) {
-    return isZh ? "说明 / 设计文档" : "Documentation";
+    return isZh ? "文档" : "Document";
   }
   if (/\.(ts|js|mjs|cjs|py|go|rs)$/.test(lower)) {
-    return isZh ? "业务 / 引擎模块" : "Core / engine module";
+    return isZh ? "程序" : "Program";
   }
-  return isZh ? "仓库文件" : "Repository file";
-}
-
-function statusLabel(status: string, locale: "zh" | "en"): string {
-  const isZh = locale === "zh";
-  switch (status) {
-    case "added":
-    case "untracked":
-      return isZh ? "新增" : "added";
-    case "deleted":
-      return isZh ? "删除" : "deleted";
-    default:
-      return isZh ? "修改" : "modified";
-  }
+  return isZh ? "项目文件" : "Project file";
 }
 
 function dirPrefix(filePath: string): string {
@@ -204,16 +191,16 @@ function extractChangeHighlights(filePath: string, diff: string, locale: "zh" | 
 
   if (exportSymbols.length > 0) {
     const list = Array.from(new Set(exportSymbols)).slice(0, 5).join(", ");
-    push(isZh ? `导出符号：${list}` : `Exported symbols: ${list}`);
+    push(isZh ? `里面有：${list}` : `Has: ${list}`);
   }
   if (testTitles.length > 0) {
     const list = Array.from(new Set(testTitles)).slice(0, 3).join(" / ");
-    push(isZh ? `覆盖用例：${list}` : `Test cases: ${list}`);
+    push(isZh ? `测的是：${list}` : `Tests: ${list}`);
   }
 
   if (isMd) {
     for (const ctx of hunkContexts.slice(0, 2)) {
-      push(isZh ? `涉及章节：${ctx}` : `Section: ${ctx}`);
+      push(isZh ? `改在这一节：${ctx}` : `In the section: ${ctx}`);
     }
   }
 
@@ -223,7 +210,7 @@ function extractChangeHighlights(filePath: string, diff: string, locale: "zh" | 
       if (!trimmed || trimmed.startsWith("import ") || trimmed === "{" || trimmed === "}") {
         continue;
       }
-      push(isZh ? `新增：${trimmed}` : `Added: ${trimmed}`);
+      push(isZh ? `加了：${trimmed}` : `Added: ${trimmed}`);
       if (highlights.length >= 3) break;
     }
   }
@@ -232,7 +219,7 @@ function extractChangeHighlights(filePath: string, diff: string, locale: "zh" | 
     for (const line of removedLines) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("import ")) continue;
-      push(isZh ? `移除/替换：${trimmed}` : `Replaced: ${trimmed}`);
+      push(isZh ? `去掉了：${trimmed}` : `Removed: ${trimmed}`);
       if (highlights.length >= 3) break;
     }
   }
@@ -423,10 +410,10 @@ export async function explainScopeDriftFile(params: {
     bump(
       ref.nodeId,
       5,
-      isZh ? "直接引用" : "Direct import",
+      isZh ? "用到它" : "Uses it",
       isZh
-        ? `「${ref.nodeTitle}」的 ${path.posix.basename(ref.fromFile)} 直接引用了此文件`
-        : `${path.posix.basename(ref.fromFile)} in "${ref.nodeTitle}" directly imports this file`,
+        ? `「${ref.nodeTitle}」的 ${path.posix.basename(ref.fromFile)} 用到它`
+        : `${path.posix.basename(ref.fromFile)} of "${ref.nodeTitle}" uses it`,
     );
   }
 
@@ -436,10 +423,10 @@ export async function explainScopeDriftFile(params: {
       bump(
         coNodeId,
         3,
-        isZh ? `同提交 ${commit.shortSha}` : `Same commit ${commit.shortSha}`,
+        isZh ? "同一次提交" : "Same commit",
         isZh
-          ? `与「${title}」在同一提交 ${commit.shortSha} 中一起修改`
-          : `Modified alongside "${title}" in commit ${commit.shortSha}`,
+          ? `和「${title}」在同一次提交里改的（${commit.shortSha}）`
+          : `Changed in the same commit as "${title}" (${commit.shortSha})`,
       );
     }
   }
@@ -457,10 +444,10 @@ export async function explainScopeDriftFile(params: {
         bump(
           node.id,
           2,
-          isZh ? "同目录模块" : "Same directory",
+          isZh ? "同一个文件夹" : "Same folder",
           isZh
-            ? `与「${node.title}」位于同一目录（${fileDir}）`
-            : `Located in the same directory (${fileDir}) as "${node.title}"`,
+            ? `和「${node.title}」在同一个文件夹（${fileDir}）`
+            : `In the same folder as "${node.title}" (${fileDir})`,
         );
       }
     }
@@ -487,36 +474,36 @@ export async function explainScopeDriftFile(params: {
       .map((id) => `「${nodeTitleById.get(id) ?? id}」`)
       .join(isZh ? "、" : ", ");
     if (isZh) {
-      causedBySummary = `由提交 ${primary.shortSha}（${primary.subject}）引入${
-        coTitles ? `，同批改动涉及${coTitles}` : ""
+      causedBySummary = `在提交 ${primary.shortSha}（${primary.subject}）里改的${
+        coTitles ? `，一起改的还有${coTitles}` : ""
       }。`;
     } else {
-      causedBySummary = `Introduced by commit ${primary.shortSha} (${primary.subject})${
-        coTitles ? `, co-changed with ${coTitles}` : ""
+      causedBySummary = `Changed in commit ${primary.shortSha} (${primary.subject})${
+        coTitles ? `, together with ${coTitles}` : ""
       }.`;
     }
   } else if (referencedBy.length > 0) {
     const firstRef = referencedBy[0]!;
     const nodePart = firstRef.nodeTitle ? `「${firstRef.nodeTitle}」` : "";
     causedBySummary = isZh
-      ? `由当前工作区未提交改动引入，被${nodePart} ${firstRef.fromFile} 直接引用。`
-      : `Uncommitted working-tree change referenced by ${nodePart} ${firstRef.fromFile}.`;
+      ? `改了还没提交，${nodePart ? `${nodePart}的 ` : ""}${firstRef.fromFile} 用到它。`
+      : `Changed and not committed yet. Used by ${firstRef.fromFile}${firstRef.nodeTitle ? ` of "${firstRef.nodeTitle}"` : ""}.`;
   } else if (relatedRequest) {
     causedBySummary = isZh
-      ? `由当前工作区未提交改动引入，最近相关派单为「${relatedRequest.title}」（${relatedRequest.runnerLabel}）。`
-      : `Uncommitted working-tree change; latest AI task is "${relatedRequest.title}" (${relatedRequest.runnerLabel}).`;
+      ? `改了还没提交，最近派出去的是「${relatedRequest.title}」（${relatedRequest.runnerLabel}）。`
+      : `Changed and not committed yet. The latest task sent to an AI is "${relatedRequest.title}" (${relatedRequest.runnerLabel}).`;
   } else {
     causedBySummary = isZh
-      ? "由当前工作区未提交改动引入，尚未匹配到任何蓝图节点的 expectedFiles。"
-      : "Uncommitted working-tree change not yet matched by any blueprint node.";
+      ? "改了还没提交，没有里程碑说过要改它。"
+      : "Changed and not committed yet. No milestone says that it changes this file.";
   }
 
   const matchedCommitReason = commits.find((c) => c.matchedReasonLine)?.matchedReasonLine;
   let reasonSummary: string;
   if (matchedCommitReason) {
     reasonSummary = isZh
-      ? `提交说明中给出的理由：${matchedCommitReason}`
-      : `Reason noted in commit message: ${matchedCommitReason}`;
+      ? `提交说明里写着：${matchedCommitReason}`
+      : `The commit message says: ${matchedCommitReason}`;
   } else if (referencedBy.length > 0) {
     const refNames = referencedBy
       .slice(0, 2)
@@ -528,16 +515,12 @@ export async function explainScopeDriftFile(params: {
         : ` (${changeHighlights[0]})`
       : "";
     reasonSummary = isZh
-      ? `作为${fileRole}，它被 ${refNames} 引用以支撑功能实现${highlightPart}。`
-      : `As a ${fileRole.toLowerCase()}, it is imported by ${refNames}${highlightPart}.`;
-  } else if (changeHighlights.length > 0) {
-    reasonSummary = isZh
-      ? `作为${fileRole}，本次${statusLabel(status, locale)}了：${changeHighlights[0]}。`
-      : `As a ${fileRole.toLowerCase()}, this change ${statusLabel(status, locale)}: ${changeHighlights[0]}.`;
+      ? `${refNames} 要用到它${highlightPart}。`
+      : `${refNames} needs it${highlightPart}.`;
   } else {
     reasonSummary = isZh
-      ? `作为${fileRole}，本次${statusLabel(status, locale)}了 +${additions} / -${deletions} 行。`
-      : `As a ${fileRole.toLowerCase()}, ${statusLabel(status, locale)} (+${additions} / -${deletions} lines).`;
+      ? `没有写原因。加了 ${additions} 行，去掉 ${deletions} 行。`
+      : `No reason is written down. Lines added: ${additions}, removed: ${deletions}.`;
   }
 
   return {

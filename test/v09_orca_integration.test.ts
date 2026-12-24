@@ -11,10 +11,11 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { inspectGit, readAddedLines } from "../src/engine/gitInspector.js";
 import { scanChangedFiles } from "../src/engine/honestyScanner.js";
 import { parseMarkdownPlan } from "../src/engine/markdownFallback.js";
 import { loadRequests, type RequirementRequest, saveRequests } from "../src/engine/runners.js";
-import { startServer } from "../src/server/httpServer.js";
+import { startServer } from "./support/compiledServer.js";
 
 const tempDirs: string[] = [];
 const spawnedPids: number[] = [];
@@ -65,14 +66,23 @@ function initRepo(dir: string, title: string): void {
   );
 }
 
-afterEach(() => {
-  while (spawnedPids.length > 0) {
-    const pid = spawnedPids.pop()!;
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      // already exited
+function send(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    return process.kill(pid, signal);
+  } catch {
+    return false; // already exited
+  }
+}
+
+afterEach(async () => {
+  // A stopping server still writes to the registry, so its folder can only go once it has exited.
+  const running = spawnedPids.splice(0).filter((pid) => send(pid, "SIGTERM"));
+  const deadline = Date.now() + 5_000;
+  for (const pid of running) {
+    while (send(pid, 0) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
+    send(pid, "SIGKILL");
   }
   if (originalRegistry === undefined) {
     delete process.env.PLANLENS_REGISTRY_PATH;
@@ -355,7 +365,7 @@ if (args[0] === "status") {
       const synthBody = (await synthRes.json()) as {
         request: { title: string; status: string };
       };
-      expect(synthBody.request.title).toBe("AI 整理白话蓝图");
+      expect(synthBody.request.title).toBe("让 AI 画出已有功能");
       expect(synthBody.request.status).toBe("dispatched");
     } finally {
       await server.close();
@@ -373,56 +383,6 @@ if (args[0] === "status") {
     expect(node.summary).not.toContain("---");
     expect(node.summary).toBe("Handles safe execution");
     expect(node.origin?.sourceRef).toBe("docs/plans/demo.md");
-  });
-
-  it("preserves branch merge-base in synthesize prompt and warns against retrospective assumptions", async () => {
-    const dir = makeTempDir("planlens-v094-synth-");
-    mkdirSync(path.join(dir, "src"), { recursive: true });
-    execFileSync("git", ["init", "-b", "main"], { cwd: dir });
-    execFileSync("git", ["config", "user.email", "test@planlens.local"], { cwd: dir });
-    execFileSync("git", ["config", "user.name", "PlanLens Test"], { cwd: dir });
-    writeFileSync(path.join(dir, "src", "base.ts"), "export const base = 1;\n");
-    execFileSync("git", ["add", "."], { cwd: dir });
-    execFileSync("git", ["commit", "-m", "base on main"], { cwd: dir });
-    const mergeBaseSha = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: dir,
-      encoding: "utf8",
-    }).trim();
-
-    execFileSync("git", ["checkout", "-b", "feat/multi-commit"], { cwd: dir });
-    writeFileSync(path.join(dir, "src", "early.ts"), "export const early = 1;\n");
-    execFileSync("git", ["add", "."], { cwd: dir });
-    execFileSync("git", ["commit", "-m", "early feature"], { cwd: dir });
-    writeFileSync(path.join(dir, "src", "late.ts"), "export const late = 2;\n");
-    execFileSync("git", ["add", "."], { cwd: dir });
-    execFileSync("git", ["commit", "-m", "late feature"], { cwd: dir });
-    const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: dir,
-      encoding: "utf8",
-    }).trim();
-    expect(headSha).not.toBe(mergeBaseSha);
-
-    const server = await startServer({ cwd: dir, port: 0 });
-    try {
-      const res = await fetch(`${server.url}/api/blueprint/synthesize`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ runnerId: "inbox-only" }),
-      });
-      expect(res.status).toBe(201);
-      const body = (await res.json()) as {
-        request: { promptFile?: string };
-      };
-      expect(body.request.promptFile).toBeTruthy();
-      const prompt = readFileSync(path.join(dir, body.request.promptFile!), "utf8");
-      expect(prompt).toContain(`baseRef: "${mergeBaseSha}"`);
-      expect(prompt).not.toContain(`baseRef: "${headSha}"`);
-      expect(prompt).toContain("src/early.ts");
-      expect(prompt).toContain("src/late.ts");
-      expect(prompt).toContain("严禁为已经写完并提交进代码的模块编造历史性");
-    } finally {
-      await server.close();
-    }
   });
 
   it("skips files carrying planlens-ignore-file pragma while still flagging normal files", async () => {
@@ -447,26 +407,8 @@ if (args[0] === "status") {
       path.join(dir, "src", "real.ts"),
       "// TODO: real unfinished work\nexport const realVal = 2;\n",
     );
-    const findings = await scanChangedFiles(
-      dir,
-      [
-        {
-          path: "src/fixture.ts",
-          status: "untracked",
-          additions: 3,
-          deletions: 0,
-          mtimeMs: Date.now(),
-        },
-        {
-          path: "src/real.ts",
-          status: "untracked",
-          additions: 2,
-          deletions: 0,
-          mtimeMs: Date.now(),
-        },
-      ],
-      baseSha,
-    );
+    const { files } = await inspectGit(dir, baseSha);
+    const findings = await scanChangedFiles(dir, await readAddedLines(dir, files, baseSha));
     expect(findings.some((f) => f.path === "src/fixture.ts")).toBe(false);
     expect(findings.some((f) => f.path === "src/real.ts" && f.marker.includes("TODO"))).toBe(true);
   });

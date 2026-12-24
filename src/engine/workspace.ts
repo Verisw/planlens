@@ -1,30 +1,52 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import { buildGitAutoBlueprint } from "./gitAutoBlueprint.js";
-import { getBranchMergeBase, inspectGit } from "./gitInspector.js";
-import { scanChangedFiles } from "./honestyScanner.js";
-import { parseMarkdownPlan } from "./markdownFallback.js";
-import { type ProofVerification, reconcileState, type WorkbenchSnapshot } from "./reconciler.js";
-import { loadRequests } from "./runners.js";
+import { isDeepStrictEqual } from "node:util";
+import { type Attention, listAttention } from "./attention.js";
+import { guardKeyOf } from "./attribution.js";
+import { listFiles, listFilesAt } from "./baseline.js";
+import { type CardsView, needsFileList, viewCards } from "./cards.js";
+import { type CodeState, hashCovered, hashFile, identifySetup, readCode } from "./codeHash.js";
+import { listChangedSince, listOpenMoments } from "./codeMoment.js";
+import { loadProjectContextConfig } from "./contextManager.js";
+import { deadEndsAmong } from "./deadEnds.js";
+import { isSetUpAnew } from "./exampleResults.js";
+import { loadExampleViews } from "./exampleViews.js";
+import { withFileLock } from "./fileStore.js";
 import {
+  type GitSnapshot,
+  getBranchMergeBase,
+  inspectGit,
+  readAddedLines,
+} from "./gitInspector.js";
+import { matcherOf, matchGlob } from "./glob.js";
+import { scanChangedFiles } from "./honestyScanner.js";
+import { isFromRepository, ownRecords, readJournal } from "./journal.js";
+import { hasRunHere, mayRunUnattended } from "./knownCommands.js";
+import { maskKnownSecrets } from "./knownSecrets.js";
+import { listSinceMap } from "./mapGap.js";
+import { parseMarkdownPlan } from "./markdownFallback.js";
+import { findElsewhere } from "./milestoneBranches.js";
+import { type Brought, checkOwnerRecords, NOTHING_BROUGHT, splitReview } from "./ownerVerdicts.js";
+import { readKept, readMisses } from "./passNotes.js";
+import { reconcileState, type WorkbenchSnapshot } from "./reconciler.js";
+import { scanRules } from "./ruleScan.js";
+import { deriveRules } from "./rules.js";
+import { loadOwnRequests, loadRequests } from "./runners.js";
+import {
+  atomicWriteJson,
   type Blueprint,
+  type BlueprintNode,
   type EvidenceFile,
+  type EvidenceRun,
   type ReviewFile,
   validateBlueprint,
   validateEvidence,
   validateReview,
 } from "./schema.js";
+import { redactSecrets } from "./secretPatterns.js";
 
-export const FALLBACK_PLAN_CANDIDATES = [
-  "docs/plan.md",
-  "PLAN.md",
-  "plan.md",
-  "docs/PLAN.md",
-  ".planlens/plan.md",
-];
-
-const AUTO_PLAN_DIRS = ["docs/superpowers/plans", "docs/plans"];
-const AUTO_SPEC_DIRS = ["docs/superpowers/specs", "docs/specs"];
+/** The only plan in Markdown that counts by itself. Any other has to be named, see `cli.ts`. */
+const OWN_MARKDOWN_PLAN = ".planlens/plan.md";
 
 export class WorkspaceFileError extends Error {
   readonly code: "ENOENT" | "INVALID";
@@ -63,95 +85,42 @@ function parseAndValidate<T>(
   }
 }
 
-function findNewestMarkdownPlan(
-  cwd: string,
-  dirs: readonly string[] = AUTO_PLAN_DIRS,
-): { fullPath: string; relPath: string } | null {
-  let best: { fullPath: string; relPath: string; mtimeMs: number } | null = null;
+/** What `planlens init` used to put into every new plan. */
+const STARTER: BlueprintNode = {
+  id: "initial-task",
+  title: "Initial Task",
+  summary: "Replace this starter node with your real implementation steps",
+  expectedFiles: ["src/**"],
+  assumptions: [
+    {
+      id: "a-scope",
+      statement: "Keep changes strictly within expectedFiles listed above",
+      risk: "medium",
+      options: ["Keep strict scope boundary", "Allow related refactors if needed"],
+      recommended: "Keep strict scope boundary",
+    },
+  ],
+};
 
-  for (const relDir of dirs) {
-    const dirPath = path.join(cwd, relDir);
-    let entries: string[];
-    try {
-      entries = readdirSync(dirPath);
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.toLowerCase().endsWith(".md")) continue;
-      const fullPath = path.join(dirPath, entry);
-      try {
-        const stats = statSync(fullPath);
-        if (!stats.isFile()) continue;
-        if (!best || stats.mtimeMs > best.mtimeMs) {
-          best = {
-            fullPath,
-            relPath: path.posix.join(relDir, entry),
-            mtimeMs: stats.mtimeMs,
-          };
-        }
-      } catch {
-        // Skip unreadable entry
-      }
-    }
+/** As long as nobody touched that milestone, nobody planned it: it would claim all of `src/`. */
+export function withoutStarter(plan: Blueprint): Blueprint {
+  const nodes = plan.nodes.filter((node) => !isDeepStrictEqual(node, STARTER));
+  if (nodes.length === plan.nodes.length) return plan;
+  const edges = plan.edges.filter(({ from, to }) => from !== STARTER.id && to !== STARTER.id);
+  return { ...plan, nodes, edges };
+}
+
+/** Where the work began, as far as the project's own plan says so. */
+function findBaseRef(cwd: string): string | undefined {
+  try {
+    return findBlueprint(cwd)?.baseRef;
+  } catch {
+    // Another plan was named, so that this one cannot be read says nothing about it.
+    return undefined;
   }
-
-  return best ? { fullPath: best.fullPath, relPath: best.relPath } : null;
 }
 
-function stripLineAnchor(source: string): string {
-  return source
-    .trim()
-    .replace(/#L\d+(?:-L?\d+)?$/i, "")
-    .replace(/:\d+(?:[-:]\d+)?$/, "");
-}
-
-function verifyProofProvenance(
-  cwd: string,
-  blueprint: Blueprint,
-  evidence: EvidenceFile,
-): Map<string, ProofVerification[]> {
-  const result = new Map<string, ProofVerification[]>();
-  const passingRunsById = new Map(
-    evidence.runs.filter((r) => r.exitCode === 0).map((r) => [r.id, r]),
-  );
-  const root = path.resolve(cwd);
-
-  for (const node of blueprint.nodes) {
-    if (!node.behaviorProofs || node.behaviorProofs.length === 0) continue;
-    const verifications: ProofVerification[] = node.behaviorProofs.map((proof) => {
-      if (proof.evidenceRunId && passingRunsById.has(proof.evidenceRunId)) {
-        return {
-          status: "verified_evidence",
-          matchedEvidenceId: proof.evidenceRunId,
-          ...(proof.source ? { resolvedSource: proof.source } : {}),
-        };
-      }
-      if (proof.source && proof.source.trim().length > 0) {
-        const rel = stripLineAnchor(proof.source);
-        const resolved = path.resolve(root, rel);
-        const inside =
-          resolved === root ||
-          (!path.relative(root, resolved).startsWith("..") &&
-            !path.isAbsolute(path.relative(root, resolved)));
-        if (inside && rel.length > 0 && existsSync(resolved)) {
-          return {
-            status: "source_exists",
-            resolvedSource: proof.source,
-          };
-        }
-      }
-      return {
-        status: "unverified_claim",
-        ...(proof.source ? { resolvedSource: proof.source } : {}),
-      };
-    });
-    result.set(node.id, verifications);
-  }
-  return result;
-}
-
-export function loadBlueprintFromDisk(cwd: string, planPath?: string): Blueprint {
+function findBlueprint(cwd: string, planPath?: string): Blueprint | undefined {
   if (planPath !== undefined && planPath.trim().length > 0) {
     const resolved = path.isAbsolute(planPath) ? planPath : path.resolve(cwd, planPath);
     const raw = readTextIfPresent(resolved);
@@ -159,20 +128,22 @@ export function loadBlueprintFromDisk(cwd: string, planPath?: string): Blueprint
       throw new WorkspaceFileError("ENOENT", planPath, `Plan file not found: ${planPath}`);
     }
     if (resolved.endsWith(".json")) {
-      const bp = parseAndValidate(raw, planPath, validateBlueprint);
+      const bp = withoutStarter(parseAndValidate(raw, planPath, validateBlueprint));
       return {
         ...bp,
         source: bp.source ?? "blueprint-json",
         sourcePath: bp.sourcePath ?? planPath,
       };
     }
-    return parseMarkdownPlan(raw, { sourcePath: planPath });
+    return parseMarkdownPlan(raw, { sourcePath: planPath, baseRef: findBaseRef(cwd) });
   }
 
   const blueprintJsonPath = path.join(cwd, ".planlens", "blueprint.json");
   const blueprintRaw = readTextIfPresent(blueprintJsonPath);
   if (blueprintRaw !== null) {
-    const bp = parseAndValidate(blueprintRaw, ".planlens/blueprint.json", validateBlueprint);
+    const bp = withoutStarter(
+      parseAndValidate(blueprintRaw, ".planlens/blueprint.json", validateBlueprint),
+    );
     return {
       ...bp,
       source: bp.source ?? "blueprint-json",
@@ -180,125 +151,263 @@ export function loadBlueprintFromDisk(cwd: string, planPath?: string): Blueprint
     };
   }
 
-  const newestPlan = findNewestMarkdownPlan(cwd, AUTO_PLAN_DIRS);
-  if (newestPlan) {
-    const raw = readTextIfPresent(newestPlan.fullPath);
-    if (raw !== null) {
-      return parseMarkdownPlan(raw, { sourcePath: newestPlan.relPath });
-    }
-  }
+  const ownPlan = readTextIfPresent(path.join(cwd, OWN_MARKDOWN_PLAN));
+  if (ownPlan === null) return undefined;
+  return parseMarkdownPlan(ownPlan, { sourcePath: OWN_MARKDOWN_PLAN });
+}
 
-  for (const candidate of FALLBACK_PLAN_CANDIDATES) {
-    const fullPath = path.join(cwd, candidate);
-    const raw = readTextIfPresent(fullPath);
-    if (raw !== null) {
-      return parseMarkdownPlan(raw, { sourcePath: candidate });
+/** The plan in force: the one that is named, or the project's own. Without any, an empty one. */
+export function loadBlueprintFromDisk(cwd: string, planPath?: string): Blueprint {
+  return (
+    findBlueprint(cwd, planPath) ?? {
+      version: "1",
+      title: path.basename(cwd) || "Project",
+      source: "markdown-fallback",
+      nodes: [],
+      edges: [],
     }
-  }
+  );
+}
 
-  const newestSpec = findNewestMarkdownPlan(cwd, AUTO_SPEC_DIRS);
-  if (newestSpec) {
-    const raw = readTextIfPresent(newestSpec.fullPath);
-    if (raw !== null) {
-      return parseMarkdownPlan(raw, { sourcePath: newestSpec.relPath });
+/** The same for work that needs one. */
+export function loadStrictBlueprint(cwd: string, planPath?: string): Blueprint {
+  const plan = findBlueprint(cwd, planPath);
+  if (plan) return plan;
+  throw new WorkspaceFileError(
+    "ENOENT",
+    ".planlens/blueprint.json",
+    'No .planlens/blueprint.json found. Run "planlens init" first.',
+  );
+}
+
+type Fields = Record<string, unknown>;
+
+/** `stored` with what differs between `before` and `after`; everything else stays as stored. */
+function applyChanges(stored: object, before: object, after: object): Fields {
+  const result: Fields = { ...stored };
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const value = (after as Fields)[key];
+    if (isDeepStrictEqual((before as Fields)[key], value)) continue;
+    if (value === undefined) delete result[key];
+    else result[key] = value;
+  }
+  return result;
+}
+
+/** Changes the plan file. What `change` leaves alone stays as the file has it, known or not. */
+export function updateBlueprintFile(
+  cwd: string,
+  change: (current: Blueprint) => Blueprint,
+  fallback?: Blueprint,
+): Blueprint {
+  const file = path.join(cwd, ".planlens", "blueprint.json");
+  return withFileLock(file, () => {
+    const raw = readTextIfPresent(file);
+    if (raw === null) {
+      const next = validateBlueprint(change(structuredClone(fallback ?? loadStrictBlueprint(cwd))));
+      atomicWriteJson(file, next);
+      return next;
     }
-  }
+    const current = parseAndValidate(raw, ".planlens/blueprint.json", validateBlueprint);
+    const next = change(structuredClone(current));
+    const stored = JSON.parse(raw) as Fields & { nodes: object[] };
+    const merged = applyChanges(stored, current, next);
+    if (!isDeepStrictEqual(current.nodes, next.nodes)) {
+      // Validation keeps the order, so a milestone and its stored form share an index.
+      const known = new Map(
+        current.nodes.map((node, i) => [node.id, { node, asStored: stored.nodes[i] as object }]),
+      );
+      merged.nodes = next.nodes.map((node) => {
+        const old = known.get(node.id);
+        return old ? applyChanges(old.asStored, old.node, node) : node;
+      });
+    }
+    const valid = validateBlueprint(merged);
+    atomicWriteJson(file, merged);
+    return valid;
+  });
+}
 
-  return {
-    version: "1",
-    title: path.basename(cwd) || "Project",
-    source: "markdown-fallback",
-    nodes: [],
-    edges: [],
+/** What the owner answered and accepted, as far as the file can speak for them, and the rest. */
+export function readReviewFile(cwd: string): { review: ReviewFile | null; brought: Brought } {
+  const reviewPath = path.join(cwd, ".planlens", "review.json");
+  const raw = readTextIfPresent(reviewPath);
+  if (raw === null) return { review: null, brought: NOTHING_BROUGHT };
+  const review = parseAndValidate(raw, ".planlens/review.json", validateReview);
+  return isFromRepository(cwd, reviewPath)
+    ? splitReview(review, readJournal(cwd).events)
+    : { review, brought: NOTHING_BROUGHT };
+}
+
+export const loadReviewFromDisk = (cwd: string): ReviewFile | null => readReviewFile(cwd).review;
+
+/** Whether a result can have come from this computer: its command ran here, and not tomorrow. */
+function ranHere(cwd: string): (run: EvidenceRun) => boolean {
+  const known = new Map<string, boolean>();
+  const now = Date.now();
+  return ({ cmd, finishedAt }) => {
+    if (!known.has(cmd)) known.set(cmd, hasRunHere(cwd, cmd));
+    return known.get(cmd) === true && Date.parse(finishedAt) <= now;
   };
 }
 
-export function loadStrictBlueprint(cwd: string): Blueprint {
-  const blueprintJsonPath = path.join(cwd, ".planlens", "blueprint.json");
-  const raw = readTextIfPresent(blueprintJsonPath);
-  if (raw === null) {
-    throw new WorkspaceFileError(
-      "ENOENT",
-      ".planlens/blueprint.json",
-      'No .planlens/blueprint.json found. Run "planlens init" first.',
-    );
-  }
-  return parseAndValidate(raw, ".planlens/blueprint.json", validateBlueprint);
-}
-
-export function loadReviewFromDisk(cwd: string): ReviewFile | null {
-  const reviewPath = path.join(cwd, ".planlens", "review.json");
-  const raw = readTextIfPresent(reviewPath);
-  if (raw === null) {
-    return null;
-  }
-  return parseAndValidate(raw, ".planlens/review.json", validateReview);
-}
-
-export function loadEvidenceFromDisk(cwd: string): EvidenceFile {
+/** `foreign`: results that came with the repository and say nothing here. They stay in the file. */
+export function loadEvidenceFromDisk(cwd: string): EvidenceFile & { foreign: EvidenceRun[] } {
   const evidencePath = path.join(cwd, ".planlens", "evidence.json");
   const raw = readTextIfPresent(evidencePath);
   if (raw === null) {
-    return { runs: [] };
+    return { runs: [], foreign: [] };
   }
-  return parseAndValidate(raw, ".planlens/evidence.json", validateEvidence);
+  const { runs } = parseAndValidate(raw, ".planlens/evidence.json", validateEvidence);
+  const counts = isFromRepository(cwd, evidencePath) ? ranHere(cwd) : () => true;
+  return { runs: runs.filter(counts), foreign: runs.filter((run) => !counts(run)) };
 }
 
-export async function loadEffectiveBlueprint(cwd: string, planPath?: string): Promise<Blueprint> {
-  let blueprint = loadBlueprintFromDisk(cwd, planPath);
-  if (blueprint.nodes.length > 0) {
-    return blueprint;
-  }
-  const effectiveBaseRef = blueprint.baseRef ?? (await getBranchMergeBase(cwd));
-  const git = await inspectGit(cwd, effectiveBaseRef);
-  const nonInternalFiles = git.files.filter((f) => {
-    const norm = f.path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
-    return norm !== ".planlens" && !norm.startsWith(".planlens/");
-  });
-  if (nonInternalFiles.length > 0) {
-    blueprint = buildGitAutoBlueprint(git, cwd);
-  }
-  return blueprint;
+/** Examples as they stand, and the code if anything has to be compared with it: reading it is slow. */
+async function readExamples(
+  cwd: string,
+  options: { locale: "zh" | "en"; planPath?: string; isReadonly: boolean; code?: CodeState },
+  isCodeNeeded: boolean,
+) {
+  const { views, code = options.code, gap } = await loadExampleViews(cwd, options);
+  const read = () => (isCodeNeeded ? readCode(cwd) : undefined);
+  return { examples: views, code: code ?? (await read()), gap };
+}
+
+/**
+ * Whether what the plan calls existing was there when it began. Anybody can write that into the
+ * plan, and new work would never be looked at.
+ */
+async function findExisting(
+  cwd: string,
+  { nodes, mappedRef }: Blueprint,
+  { isGitRepo, baseRef }: Pick<GitSnapshot, "isGitRepo" | "baseRef">,
+): Promise<ReadonlySet<string>> {
+  const claimed = nodes.filter(({ existing }) => existing);
+  if (claimed.length === 0) return new Set();
+  // Without git nobody can tell.
+  const drawnFrom = mappedRef ?? baseRef;
+  const files = isGitRepo ? await listFilesAt(cwd, drawnFrom).catch(() => undefined) : undefined;
+  const isThere = ({ expectedFiles }: BlueprintNode) =>
+    !files || [...files].some(matcherOf(expectedFiles));
+  return new Set(claimed.filter(isThere).map(({ id }) => id));
+}
+
+/** A project as it stands, with what follows from all of it together. */
+export interface ProjectSnapshot extends WorkbenchSnapshot {
+  attention: Attention;
+  cards: CardsView;
 }
 
 export async function loadWorkspaceSnapshot(
   cwd: string,
-  opts?: { planPath?: string; readonly?: boolean },
-): Promise<WorkbenchSnapshot> {
-  let blueprint = loadBlueprintFromDisk(cwd, opts?.planPath);
-  const effectiveBaseRef = blueprint.baseRef ?? (await getBranchMergeBase(cwd));
-  const git = await inspectGit(cwd, effectiveBaseRef);
-  const findings = git.isGitRepo ? await scanChangedFiles(cwd, git.files, git.baseRef) : [];
-
-  const nonInternalFiles = git.files.filter((f) => {
-    const norm = f.path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
-    return norm !== ".planlens" && !norm.startsWith(".planlens/");
-  });
-  if (blueprint.nodes.length === 0 && nonInternalFiles.length > 0) {
-    blueprint = buildGitAutoBlueprint(git, cwd);
-  }
-
-  const review = loadReviewFromDisk(cwd);
+  opts: {
+    planPath?: string;
+    readonly?: boolean;
+    /** The explanations of examples are texts, and so are decisions that count as rules. */
+    locale?: "zh" | "en";
+    /** From a caller that has just read it. */
+    code?: CodeState;
+  } = {},
+): Promise<ProjectSnapshot> {
+  const { planPath, readonly = false, locale = "zh" } = opts;
+  const blueprint = loadBlueprintFromDisk(cwd, planPath);
   const evidence = loadEvidenceFromDisk(cwd);
-  const requests = loadRequests(cwd);
+  const planned = new Set<string | undefined>(blueprint.nodes.map(({ id }) => id));
+  const misses = readMisses(cwd);
+  const isCompared = ({ nodeId, ownId, codeId }: EvidenceRun) =>
+    (ownId ?? codeId) !== undefined && planned.has(nodeId);
+  const { events, entries } = readJournal(cwd);
+  const { review, brought } = readReviewFile(cwd);
+  const records = checkOwnerRecords(cwd, { blueprint, review, runs: evidence.runs }, events);
+  const git = await inspectGit(cwd, blueprint.baseRef ?? (await getBranchMergeBase(cwd)));
+  const existing = await findExisting(cwd, blueprint, git);
+  // The plan can have begun long before the map was drawn.
+  const { mappedRef } = blueprint;
+  const isDrawnLater = existing.size > 0 && mappedRef !== undefined && mappedRef !== git.baseRef;
+  const sinceMap = isDrawnLater ? await listSinceMap(cwd, blueprint) : undefined;
+  const hasChanges = ({ expectedFiles }: BlueprintNode) =>
+    git.files.some(({ path: file }) => expectedFiles.some((it) => matchGlob(it, file)));
+  const hasRun = ({ id }: BlueprintNode) => evidence.runs.some(({ nodeId }) => nodeId === id);
+  const moments = listOpenMoments(records, (node) => hasRun(node) || hasChanges(node));
 
+  const isCodeNeeded =
+    Object.keys(misses).length + moments.length > 0 || evidence.runs.some(isCompared);
+  const options = { locale, planPath, isReadonly: readonly, code: opts.code };
+  const { examples, code, gap } = await readExamples(cwd, options, isCodeNeeded);
+  const added = git.isGitRepo ? await readAddedLines(cwd, git.files, git.baseRef) : new Map();
+  const findings = await scanChangedFiles(cwd, added);
+
+  const changes = await Promise.all(
+    moments.map((then) => code && listChangedSince(cwd, then, code)),
+  );
+  const changedSince = new Map(moments.map((then, i) => [then, changes[i]]));
+
+  const ofFile = (file: string) => hashFile(cwd, file);
+  const ofCovered = code && ((patterns: string[]) => hashCovered(code, patterns));
+  const elsewhere = await findElsewhere(cwd, records, {
+    runs: evidence.runs,
+    hasChanges,
+    readCode: async () => code ?? readCode(cwd),
+    mayNote: !readonly,
+  });
+  const isSetUpHere = Object.values(misses).some(({ setupId }) => setupId !== undefined);
+  const setupId = code && isSetUpHere ? identifySetup(code) : undefined;
+  const missOf = ({ id, expectedFiles }: BlueprintNode) => {
+    const { codeId, ownId, names, ...miss } = misses[guardKeyOf(id)] ?? {};
+    const isTried = Boolean(ownId) && ownId === ofCovered?.(expectedFiles);
+    if (elsewhere.has(id)) return { isTried };
+    if (isSetUpAnew(miss, setupId)) return { isSetUpAnew: true };
+    return codeId !== undefined && codeId === code?.id ? { lacks: names } : {};
+  };
+
+  const isKept = await readKept(cwd);
   const snapshot = reconcileState({
-    blueprint,
-    review,
+    ...records,
+    brought: brought.nodeSignoffs,
+    wasThere: ({ id }) => existing.has(id),
+    ...(sinceMap ? { sinceMap: new Set(sinceMap) } : {}),
+    isKept: ({ id, expectedFiles }) => isKept(guardKeyOf(id), expectedFiles),
+    elsewhere,
+    missOf,
     evidence,
     git,
     findings,
-    requests,
-    mode: { demo: false, readonly: opts?.readonly ?? false },
+    requests: loadRequests(cwd),
+    mode: { demo: false, readonly },
+    examples,
+    mayRunByItself: (cmd) => mayRunUnattended(cwd, cmd),
+    hashFile: ofFile,
+    hashCovered: ofCovered,
+    codeId: code?.id,
+    changedSince: (then) => changedSince.get(then),
+    asStored: (cmd) => redactSecrets(maskKnownSecrets(cwd, cmd)),
   });
 
-  const proofMap = verifyProofProvenance(cwd, blueprint, evidence);
+  const rules = deriveRules({
+    events,
+    ownEvents: ownRecords(cwd, events),
+    invariants: loadProjectContextConfig(cwd).invariants,
+    blueprint: records.blueprint,
+    review: records.review,
+    locale,
+  });
+  const violations = git.isGitRepo ? scanRules(cwd, rules, added) : [];
+  if (violations.length > 0) snapshot.ruleViolations = violations;
   for (const node of snapshot.nodes) {
-    const verifications = proofMap.get(node.id);
-    if (verifications) {
-      node.proofVerifications = verifications;
-    }
+    const own = violations.filter((item) =>
+      node.matchedFiles.some((file) => file.path === item.path),
+    );
+    if (own.length > 0) node.ruleViolations = own;
   }
 
-  return snapshot;
+  const deadEnds = deadEndsAmong(entries);
+  const known = { ...snapshot, rules, events, deadEnds, requests: loadOwnRequests(cwd) };
+  const listAll = async () => (code ? [...code.files.keys()] : [...(await listFiles(cwd))]);
+  return {
+    ...snapshot,
+    ...(gap ? { codeGap: gap } : {}),
+    attention: listAttention(known),
+    cards: viewCards(known, needsFileList(known) ? await listAll() : []),
+  };
 }

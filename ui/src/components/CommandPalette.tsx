@@ -1,13 +1,10 @@
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { getDemoNodeTitle, getHumanStateLabel, type Locale, MESSAGES } from "../i18n";
+import { nameOf, placeOf, toneOf } from "../fleet";
+import { getDemoNodeTitle, type Locale, MESSAGES } from "../i18n";
+import { stageBadge } from "../statusLines";
 import type { StudioTheme } from "../theme";
-import {
-  type FleetServerStatus,
-  HUMAN_STATE_META,
-  type HumanNodeState,
-  type ReconciledNode,
-} from "../types";
+import type { FleetServerStatus, HumanNodeState, ReconciledNode } from "../types";
 import {
   ActivityIcon,
   ArrowRightIcon,
@@ -28,19 +25,20 @@ export interface CommandPaletteProps {
   effectiveStates: Map<string, HumanNodeState>;
   fleet: FleetServerStatus[];
   activeWorkspaceId: string | null;
-  viewMode: "fleet" | "map" | "focus";
+  viewMode: "fleet" | "map" | "home";
   theme: StudioTheme;
   locale: Locale;
   isDemo: boolean;
   canMutate: boolean;
   onSelectNode: (nodeId: string) => void;
   onSelectWorkspace: (workspaceId: string) => void;
-  onChangeViewMode: (mode: "fleet" | "map" | "focus") => void;
+  onChangeViewMode: (mode: "fleet" | "map" | "home") => void;
   onToggleTheme: () => void;
   onToggleLocale: () => void;
   onOpenNewRequest?: () => void;
   onOpenDelivery?: () => void;
   onCopyPrompt?: () => void;
+  copyLabel: string;
   onJumpNextAttention?: () => void;
 }
 
@@ -76,6 +74,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenNewRequest,
   onOpenDelivery,
   onCopyPrompt,
+  copyLabel,
   onJumpNextAttention,
 }) => {
   const t = MESSAGES[locale];
@@ -105,23 +104,27 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <ActivityIcon className="h-3.5 w-3.5" />,
         onSelect: () => onChangeViewMode("fleet"),
       },
+      ...(nodes.length > 0
+        ? [
+            {
+              id: "act-map",
+              group: "actions" as const,
+              label: t.cmdPaletteActionMap,
+              sublabel: viewMode === "map" ? t.fleetCurrentBadge : undefined,
+              shortcut: "2",
+              icon: <LayersIcon className="h-3.5 w-3.5" />,
+              onSelect: () => onChangeViewMode("map"),
+            },
+          ]
+        : []),
       {
-        id: "act-map",
+        id: "act-home",
         group: "actions",
-        label: t.cmdPaletteActionMap,
-        sublabel: viewMode === "map" ? t.fleetCurrentBadge : undefined,
-        shortcut: "2",
-        icon: <LayersIcon className="h-3.5 w-3.5" />,
-        onSelect: () => onChangeViewMode("map"),
-      },
-      {
-        id: "act-focus",
-        group: "actions",
-        label: t.cmdPaletteActionFocus,
-        sublabel: viewMode === "focus" ? t.fleetCurrentBadge : undefined,
+        label: t.cmdPaletteActionHome,
+        sublabel: viewMode === "home" ? t.fleetCurrentBadge : undefined,
         shortcut: "3",
         icon: <SparklesIcon className="h-3.5 w-3.5" />,
-        onSelect: () => onChangeViewMode("focus"),
+        onSelect: () => onChangeViewMode("home"),
       },
       {
         id: "act-theme",
@@ -150,7 +153,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: "act-next",
         group: "actions",
         label: t.cmdPaletteActionNextAttention,
-        shortcut: "]",
         icon: <ArrowRightIcon className="h-3.5 w-3.5" />,
         onSelect: onJumpNextAttention,
       });
@@ -180,7 +182,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       items.push({
         id: "act-copy",
         group: "actions",
-        label: t.cmdPaletteActionCopyPrompt,
+        label: copyLabel,
         icon: <CopyIcon className="h-3.5 w-3.5" />,
         onSelect: onCopyPrompt,
       });
@@ -188,19 +190,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     for (const node of nodes) {
       const st = effectiveStates.get(node.id) ?? node.humanState;
-      const meta = HUMAN_STATE_META[st];
-      const hasImpl = node.matchedFiles.length > 0 || node.latestEvidence !== null;
+      const { label, meta } = stageBadge(node, st, locale);
       items.push({
         id: `node-${node.id}`,
         group: "nodes",
         label: getDemoNodeTitle(node.id, node.title, isDemo, locale),
         sublabel: node.id,
         dotColor: meta.dotColor,
-        activeBadge: getHumanStateLabel(st, locale, hasImpl),
-        onSelect: () => {
-          onSelectNode(node.id);
-          if (viewMode === "fleet") onChangeViewMode("map");
-        },
+        activeBadge: label,
+        onSelect: () => onSelectNode(node.id),
       });
     }
 
@@ -208,16 +206,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       items.push({
         id: `ws-${ws.workspaceId}`,
         group: "workspaces",
-        label: ws.blueprintTitle || ws.name,
-        sublabel: ws.branch ? `${ws.branch} · :${ws.port}` : `:${ws.port}`,
+        label: nameOf(ws),
+        sublabel: placeOf(ws),
         activeBadge:
           ws.workspaceId === activeWorkspaceId
             ? t.fleetCurrentBadge
             : ws.attentionCount > 0
               ? `${ws.attentionCount} ${t.fleetNeedsAttentionSuffix}`
               : undefined,
-        dotColor:
-          ws.attentionCount > 0 ? "var(--pl-badge-warn-dot)" : "var(--pl-badge-success-dot)",
+        dotColor: `var(--pl-badge-${toneOf(ws)}-dot)`,
         onSelect: () => onSelectWorkspace(ws.workspaceId),
       });
     }
@@ -242,6 +239,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenNewRequest,
     onOpenDelivery,
     onCopyPrompt,
+    copyLabel,
     onJumpNextAttention,
   ]);
 

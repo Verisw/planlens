@@ -1,7 +1,7 @@
 {
   "name": "planlens",
   "version": "1.0.0",
-  "description": "Local-only blueprint visualizer, objective verification & long-horizon context workbench for AI coding agents",
+  "description": "The local console for the rules and guardrails of a long project built with AI coding agents",
   "type": "module",
   "license": "GPL-3.0-or-later",
   "author": "Verisw",
@@ -19,9 +19,10 @@
     "claude-code",
     "codex",
     "cursor",
-    "context-engineering",
-    "dag",
-    "verification",
+    "gemini-cli",
+    "project-rules",
+    "guardrails",
+    "regression-testing",
     "local-first",
     "devtools"
   ],
@@ -34,6 +35,7 @@
   "files": [
     "dist",
     "dist-ui",
+    "mac",
     "templates",
     "LICENSE",
     "README.md",

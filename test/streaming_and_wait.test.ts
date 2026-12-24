@@ -3,8 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, inject, it } from "vitest";
 import { formatReviewFeedback, formatTerminalBanner } from "../src/engine/feedback.js";
 import { type Blueprint, hashStatement } from "../src/engine/schema.js";
 import {
@@ -13,8 +12,7 @@ import {
   startServer,
 } from "../src/server/httpServer.js";
 
-const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CLI_PATH = path.resolve(TEST_DIR, "..", "dist", "cli.js");
+const CLI_PATH = path.join(inject("compiledDir"), "cli.js");
 
 const tempDirs: string[] = [];
 const activeServers: PlanlensServer[] = [];
@@ -98,11 +96,11 @@ describe("streaming feedback & terminal wait", () => {
 
     const zhMd = formatReviewFeedback(snap, "zh");
     expect(zhMd).toContain("# PlanLens 评审反馈：");
-    expect(zhMd).toContain("## 评审决策");
+    expect(zhMd).toContain("## 负责人拍的板");
 
     const enMd = formatReviewFeedback(snap, "en");
     expect(enMd).toContain("# PlanLens Review Feedback:");
-    expect(enMd).toContain("## Review Decisions");
+    expect(enMd).toContain("## What the Owner Decided");
 
     const banner = formatTerminalBanner({
       submissionId: "sub-1",

@@ -6,17 +6,17 @@ const execFileAsync = promisify(execFile);
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, inject, it } from "vitest";
 import type { GitSnapshot } from "../src/engine/gitInspector.js";
 import { scanAddedLinesForFindings } from "../src/engine/honestyScanner.js";
-import { extractToolActivity, formatGateHookOutput } from "../src/engine/hooks.js";
+import { extractToolActivity } from "../src/engine/hooks.js";
 import { parseMarkdownPlan } from "../src/engine/markdownFallback.js";
 import { reconcileState } from "../src/engine/reconciler.js";
-import type { Blueprint, EvidenceFile, ReviewFile } from "../src/engine/schema.js";
-import { loadWorkspaceSnapshot } from "../src/engine/workspace.js";
+import type { Blueprint, ReviewFile } from "../src/engine/schema.js";
+import { loadBlueprintFromDisk } from "../src/engine/workspace.js";
 import { computeWorkspaceId, startServer } from "../src/server/httpServer.js";
 
-const CLI_PATH = path.resolve(__dirname, "..", "dist", "cli.js");
+const CLI_PATH = path.join(inject("compiledDir"), "cli.js");
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -60,7 +60,7 @@ afterEach(() => {
 });
 
 describe("planlens v0.3 product hardening", () => {
-  it("self-heals rework after newer edit and fresh passing evidence", () => {
+  it("brings reworked milestones back to the owner, who alone can release them", () => {
     const blueprint: Blueprint = {
       version: "1",
       title: "Self-healing rework",
@@ -123,7 +123,7 @@ describe("planlens v0.3 product hardening", () => {
     expect(beforeB.reworkDetails?.[0]?.note).toBe("Handle null input");
     expect(beforeFix.overallStatus).toBe("changes_requested");
 
-    // After edit + fresh passing evidence newer than reworkTime: heals to ready_for_review!
+    // After edit + fresh passing evidence newer than reworkTime: ready for another look.
     const afterFix = reconcileState({
       blueprint,
       review,
@@ -156,13 +156,13 @@ describe("planlens v0.3 product hardening", () => {
     expect(afterA.humanState).toBe("ready_for_review");
     expect(afterA.previousReworkNote).toBe("Handle null input");
     expect(afterB.humanState).toBe("waiting");
-    expect(afterFix.overallStatus).toBe("approved");
+    expect(afterFix.overallStatus).toBe("pending_review");
   });
 
-  it("invalidates accepted signoff when files change or checks fail after acceptance", () => {
+  it("keeps an acceptance when files change and checks fail afterwards, but reports it", () => {
     const blueprint: Blueprint = {
       version: "1",
-      title: "Stale accepted",
+      title: "Broken after acceptance",
       baseRef: "abc1234",
       nodes: [
         {
@@ -216,8 +216,9 @@ describe("planlens v0.3 product hardening", () => {
       findings: [],
     });
     const node = broken.nodes[0]!;
-    expect(node.signoffStale).toBe(true);
-    expect(node.humanState).not.toBe("human_accepted");
+    expect(node.humanState).toBe("human_accepted");
+    expect(node.changedSinceAccepted).toBe(true);
+    expect(node.status).toBe("drift_or_failed");
     expect(broken.overallStatus).toBe("changes_requested");
   });
 
@@ -258,11 +259,17 @@ describe("planlens v0.3 product hardening", () => {
     expect(snap.nodes[0]!.verifyCmdWarning).toBeDefined();
   });
 
-  it("supports clearNodeSignoffs and git-auto POST /api/review without 400 error", async () => {
-    const dir = makeTempDir("planlens-v03-gitauto-");
-    initRepo(dir);
+  it("takes a send-back back with clearNodeSignoffs", async () => {
+    const dir = makeTempDir("planlens-v03-clear-");
+    const baseRef = initRepo(dir);
     mkdirSync(path.join(dir, "src", "api"), { recursive: true });
     writeFileSync(path.join(dir, "src", "api", "handler.ts"), "export const h = 1;\n");
+    mkdirSync(path.join(dir, ".planlens"), { recursive: true });
+    const api = { id: "api", title: "API", summary: "", expectedFiles: ["src/api/**"] };
+    writeFileSync(
+      path.join(dir, ".planlens", "blueprint.json"),
+      JSON.stringify({ version: "1", title: "Clear", baseRef, nodes: [api], edges: [] }),
+    );
 
     const server = await startServer({ cwd: dir, port: 0 });
     try {
@@ -276,7 +283,6 @@ describe("planlens v0.3 product hardening", () => {
       expect(existsSync(path.join(dir, ".planlens", "server.json"))).toBe(true);
       const nodeId = state.nodes[0]!.id;
 
-      // POST rework in git-auto mode must succeed (HTTP 200, NOT 400)
       const rwRes = await fetch(`${server.url}/api/review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -313,7 +319,7 @@ describe("planlens v0.3 product hardening", () => {
         nodes: Array<{ id: string; humanSignoff?: unknown; humanState: string }>;
       };
       expect(cleared.nodes.find((n) => n.id === nodeId)?.humanSignoff).toBeUndefined();
-      expect(cleared.nodes.find((n) => n.id === nodeId)?.humanState).toBe("ready_for_review");
+      expect(cleared.nodes.find((n) => n.id === nodeId)?.humanState).toBe("in_progress");
     } finally {
       await server.close();
     }
@@ -328,10 +334,11 @@ describe("planlens v0.3 product hardening", () => {
     const serverA = await startServer({ cwd: dirA, port: 0 });
     try {
       await expect(
-        execFileAsync("node", [CLI_PATH, "note", "FROM_B", "--port", String(serverA.port)], {
-          cwd: dirB,
-          encoding: "utf8",
-        }),
+        execFileAsync(
+          "node",
+          [CLI_PATH, "note", "FROM_B", "--port", String(serverA.port), "--lang", "en"],
+          { cwd: dirB, encoding: "utf8" },
+        ),
       ).rejects.toThrow(/different PlanLens workspace/i);
 
       // Same repo note succeeds via .planlens/server.json auto-discovery (no --port flag!)
@@ -374,35 +381,6 @@ describe("planlens v0.3 product hardening", () => {
       "/tmp",
     );
     expect(ambiguousResp?.kind).toBe("shell");
-
-    const phaseOut = formatGateHookOutput({
-      submissionId: "s1",
-      submittedAt: new Date().toISOString(),
-      overallStatus: "changes_requested",
-      locale: "zh",
-      review: {
-        blueprintVersion: "1",
-        reviewedAt: new Date().toISOString(),
-        overallStatus: "changes_requested",
-        decisions: [],
-        nodeSignoffs: [{ nodeId: "n1", action: "rework", updatedAt: new Date().toISOString() }],
-      },
-      feedbackMarkdown: "rework",
-      deliveredToWaiters: 1,
-      summary: {
-        totalNodes: 1,
-        verifiedCount: 0,
-        failedOrDriftCount: 0,
-        inProgressCount: 0,
-        unverifiedCount: 1,
-        notStartedCount: 0,
-        pendingAssumptionsCount: 0,
-        warningsCount: 0,
-        scopeDriftCount: 0,
-        needsReworkCount: 1,
-      },
-    });
-    expect(phaseOut.phase).toBe("post_impl_rework");
   });
 
   it("deduplicates honesty findings per line and detects empty-catch & skipped tests", () => {
@@ -422,7 +400,7 @@ describe("planlens v0.3 product hardening", () => {
     expect(testFindings[0]!.marker).toBe("skipped-test");
   });
 
-  it("improves markdownFallback filtering and discovers docs/superpowers/specs", async () => {
+  it("improves markdownFallback filtering, and takes no design document for a plan", () => {
     const dir = makeTempDir("planlens-v03-specs-");
     initRepo(dir);
     mkdirSync(path.join(dir, "docs", "superpowers", "specs"), {
@@ -437,7 +415,7 @@ describe("planlens v0.3 product hardening", () => {
       "- [ ] 测试: 跑一遍单测",
       "- [ ] 提交: commit 改动",
       "- [x] Already finished item",
-      "- [ ] Keep fail-closed default",
+      "- [ ] Keep fail-closed default options: yes | no",
     ].join("\n");
     writeFileSync(path.join(dir, "docs", "superpowers", "specs", "2026-12-20-demo.md"), specText);
 
@@ -447,58 +425,7 @@ describe("planlens v0.3 product hardening", () => {
     expect(n.verifyCmd).toBeUndefined();
     expect(n.assumptions?.map((a) => a.statement)).toEqual(["Keep fail-closed default"]);
 
-    const snap = await loadWorkspaceSnapshot(dir);
-    expect(snap.blueprint.sourcePath).toBe("docs/superpowers/specs/2026-12-20-demo.md");
-  });
-
-  it("computes behaviorProof provenance accurately", async () => {
-    const dir = makeTempDir("planlens-v03-proofs-");
-    initRepo(dir);
-    const blueprint: Blueprint = {
-      version: "1",
-      title: "Proof provenance",
-      baseRef: "HEAD",
-      nodes: [
-        {
-          id: "n1",
-          title: "Node 1",
-          summary: "Verify proofs",
-          expectedFiles: ["src/base.ts"],
-          behaviorProofs: [
-            { label: "real run", kind: "command", after: "ok", evidenceRunId: "e-pass" },
-            { label: "source check", kind: "io", after: "ok", source: "src/base.ts#L1" },
-            { label: "ai claim", kind: "preview", after: "fake", source: "src/missing.ts" },
-          ],
-        },
-      ],
-      edges: [],
-    };
-    const evidence: EvidenceFile = {
-      runs: [
-        {
-          id: "e-pass",
-          nodeId: "n1",
-          cmd: "npm test",
-          exitCode: 0,
-          durationMs: 10,
-          finishedAt: new Date().toISOString(),
-          outputTail: "PASS",
-        },
-      ],
-    };
-    mkdirSync(path.join(dir, ".planlens"), { recursive: true });
-    writeFileSync(
-      path.join(dir, ".planlens", "blueprint.json"),
-      JSON.stringify(blueprint, null, 2),
-    );
-    writeFileSync(path.join(dir, ".planlens", "evidence.json"), JSON.stringify(evidence, null, 2));
-
-    const snap = await loadWorkspaceSnapshot(dir);
-    expect(snap.nodes[0]!.proofVerifications?.map((p) => p.status)).toEqual([
-      "verified_evidence",
-      "source_exists",
-      "unverified_claim",
-    ]);
+    expect(loadBlueprintFromDisk(dir).nodes).toEqual([]);
   });
 
   it("planlens status displays [REWORK] and exits 2 on needs_rework", () => {
@@ -537,7 +464,7 @@ describe("planlens v0.3 product hardening", () => {
     let exitCode = 0;
     let output = "";
     try {
-      output = execFileSync("node", [CLI_PATH, "status"], {
+      output = execFileSync("node", [CLI_PATH, "status", "--lang", "en"], {
         cwd: dir,
         encoding: "utf8",
       });

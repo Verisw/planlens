@@ -1,18 +1,23 @@
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { UnsavedPrompt, useLeaveGuard, useUnsaved } from "../drafts";
+import { keepTarget } from "../fleet";
 import { type Locale, MESSAGES } from "../i18n";
+import { presetRunner, rememberRunner } from "../runners";
+import { ask, baseOf, reasonOf } from "../service";
 import {
   type FleetServerStatus,
-  loadPreferredRunnerId,
   loadPreferredRunnerModel,
   type ProjectContextSnapshot,
+  type RelatedMemoryItem,
   type RequirementRelationType,
   type RequirementRequest,
   type RunnerInfo,
-  savePreferredRunnerId,
+  type RunnersResponse,
   savePreferredRunnerModel,
 } from "../types";
 import { XIcon } from "./Icons";
+import { RunnerNote } from "./RunnerNote";
 
 export interface RequirementNodeRef {
   id: string;
@@ -117,6 +122,7 @@ export interface NewRequirementModalProps {
   onSubmitted: (params: {
     request: RequirementRequest;
     deliveredToWaiters: number;
+    runnerKind?: RunnerInfo["kind"];
     workspaceId: string;
   }) => void;
   locale: Locale;
@@ -142,6 +148,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
   const [relationType, setRelationType] = useState<RequirementRelationType>("auto");
   const [relationNote, setRelationNote] = useState("");
   const [runners, setRunners] = useState<RunnerInfo[]>([]);
+  const [leftOut, setLeftOut] = useState<string[]>([]);
   const [selectedRunnerId, setSelectedRunnerId] = useState<string>("inbox-only");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [customModelMode, setCustomModelMode] = useState(false);
@@ -151,7 +158,12 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
   const [loadingMeta, setLoadingMeta] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [related, setRelated] = useState<RelatedMemoryItem[] | "unavailable">([]);
   const wasOpenRef = useRef(false);
+  // The parent rebuilds this list on every background refresh. Reading it through a ref keeps
+  // those refreshes from reloading the form and clearing what the user already picked.
+  const currentNodesRef = useRef(currentNodes);
+  currentNodesRef.current = currentNodes;
 
   useEffect(() => {
     setModalFleet(fleet);
@@ -182,11 +194,9 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    fetch("/api/fleet", { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) return;
-        const data = (await res.json()) as { fleet?: FleetServerStatus[] };
-        if (cancelled || !Array.isArray(data.fleet)) return;
+    ask<{ fleet: FleetServerStatus[] }>({ locale }, "/api/fleet")
+      .then((data) => {
+        if (cancelled) return;
         setModalFleet(data.fleet);
         onFleetLoaded?.(data.fleet);
       })
@@ -198,96 +208,72 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
     };
   }, [open, onFleetLoaded]);
 
-  // If the current selection is empty or no longer present once fleet loads,
-  // select a valid default workspace without disturbing user edits.
   useEffect(() => {
-    if (!open || effectiveFleet.length === 0) return;
-    if (targetWorkspaceId && effectiveFleet.some((w) => w.workspaceId === targetWorkspaceId)) {
-      return;
-    }
-    const nextId =
-      (defaultWorkspaceId && effectiveFleet.some((w) => w.workspaceId === defaultWorkspaceId)
-        ? defaultWorkspaceId
-        : null) ||
-      (hostWorkspaceId && effectiveFleet.some((w) => w.workspaceId === hostWorkspaceId)
-        ? hostWorkspaceId
-        : null) ||
-      effectiveFleet[0].workspaceId;
-    setTargetWorkspaceId(nextId);
-  }, [open, effectiveFleet, targetWorkspaceId, defaultWorkspaceId, hostWorkspaceId]);
+    if (!open) return;
+    const preferred = [defaultWorkspaceId, hostWorkspaceId];
+    setTargetWorkspaceId((chosen) => keepTarget(chosen, effectiveFleet, preferred));
+  }, [open, effectiveFleet, defaultWorkspaceId, hostWorkspaceId]);
+
+  const namesRef = useRef(new Map<string, string>());
+  for (const project of effectiveFleet) {
+    const { workspaceId, name, blueprintTitle } = project;
+    const isNamed = blueprintTitle && blueprintTitle !== name;
+    namesRef.current.set(workspaceId, isNamed ? `${name} · ${blueprintTitle}` : name);
+  }
+  const isAway = !effectiveFleet.some(({ workspaceId }) => workspaceId === targetWorkspaceId);
+  const choices = [
+    ...(isAway && targetWorkspaceId ? [targetWorkspaceId] : []),
+    ...effectiveFleet.map(({ workspaceId }) => workspaceId),
+  ];
 
   const targetApiBase = useMemo(() => {
     if (!targetWorkspaceId || !hostWorkspaceId || targetWorkspaceId === hostWorkspaceId) {
       return "";
     }
-    return `/api/fleet/proxy/${encodeURIComponent(targetWorkspaceId)}`;
+    return baseOf(targetWorkspaceId);
   }, [targetWorkspaceId, hostWorkspaceId]);
 
+  /** The project whose list of milestones the current choices were made from. */
+  const loadedTarget = useRef<string | null>(null);
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      loadedTarget.current = null;
+      return;
+    }
     let cancelled = false;
+    // Switching language loads the same project again and must keep what was chosen.
+    const sameTarget = loadedTarget.current === targetWorkspaceId;
     setLoadingMeta(true);
     setError(null);
-    setDependsOn([]);
+    if (!sameTarget) setDependsOn([]);
 
-    const loadRunners = fetch(`${targetApiBase}/api/runners?lang=${locale}`, {
-      cache: "no-store",
-    }).then(async (r) => {
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return (await r.json()) as { runners?: RunnerInfo[] };
-    });
+    const target = { apiBase: targetApiBase, locale };
+    const loadRunners = ask<RunnersResponse>(target, "/api/runners");
 
     const loadNodes =
-      targetWorkspaceId === defaultWorkspaceId && currentNodes.length > 0
-        ? Promise.resolve(currentNodes)
-        : fetch(`${targetApiBase}/api/state`, { cache: "no-store" })
-            .then(async (r) => {
-              if (!r.ok) return [];
-              const d = (await r.json()) as {
-                nodes?: Array<{
-                  id: string;
-                  title: string;
-                  summary?: string;
-                  expectedFiles?: string[];
-                }>;
-              };
-              return (d.nodes ?? []).map((n) => ({
-                id: n.id,
-                title: n.title,
-                summary: n.summary,
-                expectedFiles: n.expectedFiles,
-              }));
-            })
+      targetWorkspaceId === defaultWorkspaceId && currentNodesRef.current.length > 0
+        ? Promise.resolve(currentNodesRef.current)
+        : ask<{ nodes: RequirementNodeRef[] }>(target, "/api/state")
+            .then(({ nodes }) => nodes)
             .catch(() => []);
 
-    const loadContext = fetch(`${targetApiBase}/api/context?lang=${locale}`, { cache: "no-store" })
-      .then(async (r) => {
-        if (!r.ok) return null;
-        return (await r.json()) as ProjectContextSnapshot;
-      })
-      .catch(() => null);
+    const loadContext = ask<ProjectContextSnapshot>(target, "/api/context").catch(() => null);
 
     Promise.all([loadRunners, loadNodes, loadContext])
       .then(([runnersData, nodesList, ctxData]) => {
         if (cancelled) return;
         const list = runnersData.runners ?? [];
         setRunners(list);
+        setLeftOut(runnersData.leftOut ?? []);
         setTargetNodes(nodesList);
         setContextSnap(ctxData);
+        if (sameTarget) return;
+        loadedTarget.current = targetWorkspaceId;
         setForceDispatch(false);
-        const preferredId = loadPreferredRunnerId();
-        const preferred = preferredId && list.find((r) => r.id === preferredId && r.available);
-        const firstAvailable = preferred || list.find((r) => r.available);
-        if (firstAvailable) {
-          setSelectedRunnerId(firstAvailable.id);
-        } else {
-          setSelectedRunnerId("inbox-only");
-        }
+        setSelectedRunnerId(presetRunner(list)?.id ?? "inbox-only");
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : t.unknownError);
-        }
+        if (!cancelled) setError(reasonOf(err));
       })
       .finally(() => {
         if (!cancelled) setLoadingMeta(false);
@@ -296,24 +282,53 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [
-    open,
-    targetApiBase,
-    targetWorkspaceId,
-    defaultWorkspaceId,
-    currentNodes,
-    locale,
-    t.unknownError,
-  ]);
+  }, [open, targetApiBase, targetWorkspaceId, defaultWorkspaceId, locale]);
+
+  const relatedTitle = title.trim();
+  const relatedOutcome = expectedOutcome.trim();
+  const relatedDeps = relationType === "parallel" ? "" : dependsOn.join("\n");
+  useEffect(() => {
+    if (!open || relatedTitle.length < 2) {
+      setRelated([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const target = { apiBase: targetApiBase, locale };
+      const typed = {
+        title: relatedTitle,
+        expectedOutcome: relatedOutcome,
+        dependsOnNodeIds: relatedDeps ? relatedDeps.split("\n") : [],
+      };
+      ask<{ items: RelatedMemoryItem[] }>(target, "/api/requests/check", typed, controller.signal)
+        .then(({ items }) => {
+          if (!controller.signal.aborted) setRelated(items);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setRelated("unavailable");
+        });
+    }, 500);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, targetApiBase, locale, relatedTitle, relatedOutcome, relatedDeps]);
+
+  const dirty = open && [title, expectedOutcome, relationNote].some((value) => value.trim() !== "");
+  useUnsaved(dirty);
+  const leaving = useLeaveGuard(() => dirty);
+  const requestClose = () => leaving.guard(onClose);
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") requestCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   const selectedRunner = useMemo(
     () => runners.find((r) => r.id === selectedRunnerId),
@@ -339,6 +354,21 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
 
   if (!open) return null;
 
+  const rulesUnreadable = Boolean(contextSnap?.unreadableRules.length);
+  const contextBlocksDispatch =
+    rulesUnreadable ||
+    (contextSnap?.config.driftPolicy === "block" && contextSnap.health.status === "drifted");
+  // The owner can turn that off in the settings.
+  const goesAlong = contextSnap?.config.autoInjectOnDispatch === true;
+  const contextAtRisk = rulesUnreadable || contextSnap?.health.status === "drifted";
+  const relatedLabels: Record<RelatedMemoryItem["kind"], string> = {
+    delivered: t.newReqRelatedDelivered,
+    in_progress: t.newReqRelatedInProgress,
+    rework: t.newReqRelatedRework,
+    failed_attempt: t.newReqRelatedFailed,
+    lesson: t.newReqRelatedLesson,
+  };
+
   const toggleDep = (id: string) => {
     setDependsOn((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
@@ -356,10 +386,10 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
     setError(null);
     const effectiveModel = selectedRunner?.supportsModelSelection ? selectedModel.trim() : "";
     try {
-      const res = await fetch(`${targetApiBase}/api/requests`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await ask<{ request: RequirementRequest; deliveredToWaiters?: number }>(
+        { apiBase: targetApiBase, locale },
+        "/api/requests",
+        {
           title: trimmedTitle,
           expectedOutcome: trimmedOutcome,
           dependsOnNodeIds: relationType === "parallel" ? [] : dependsOn,
@@ -369,29 +399,20 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
           runnerId: selectedRunnerId,
           ...(effectiveModel ? { model: effectiveModel } : {}),
           locale,
-        }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(body?.error ?? `HTTP ${res.status}`);
-      }
+        },
+      );
       if (selectedRunner?.supportsModelSelection) {
         savePreferredRunnerModel(selectedRunnerId, effectiveModel);
       }
-      const data = (await res.json()) as {
-        request: RequirementRequest;
-        deliveredToWaiters?: number;
-      };
       onSubmitted({
         request: data.request,
         deliveredToWaiters: data.deliveredToWaiters ?? 0,
+        runnerKind: selectedRunner?.kind,
         workspaceId: targetWorkspaceId,
       });
       onClose();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : t.unknownError);
+      setError(reasonOf(err));
     } finally {
       setSubmitting(false);
     }
@@ -403,7 +424,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="new-request-modal-title"
-      onClick={onClose}
+      onClick={requestClose}
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
@@ -424,8 +445,8 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label={t.cancel}
+            onClick={requestClose}
+            aria-label={t.homeClosePanel}
             className="motion-surface rounded-lg p-1.5 text-[var(--pl-text-muted)] hover:bg-[var(--pl-surface-hover)] hover:text-[var(--pl-text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
           >
             <XIcon className="h-4 w-4" />
@@ -434,34 +455,24 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
 
         <div className="workbench-scroll max-h-[72vh] space-y-4 overflow-y-auto px-6 py-4">
           {effectiveFleet.length >= 1 && (
-            <div>
-              <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-                {t.newRequestWorkspaceLabel}
-              </label>
+            <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+              <span className="block">{t.newRequestWorkspaceLabel}</span>
               <select
                 value={targetWorkspaceId}
                 onChange={(e) => setTargetWorkspaceId(e.target.value)}
                 className="caption-2 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
               >
-                {effectiveFleet.map((w) => {
-                  const displayLabel =
-                    w.blueprintTitle && w.blueprintTitle !== w.name
-                      ? `${w.name} · ${w.blueprintTitle}`
-                      : w.blueprintTitle || w.name;
-                  return (
-                    <option key={w.workspaceId} value={w.workspaceId}>
-                      {displayLabel} (:{w.port})
-                    </option>
-                  );
-                })}
+                {choices.map((id) => (
+                  <option key={id} value={id}>
+                    {namesRef.current.get(id) ?? id}
+                  </option>
+                ))}
               </select>
-            </div>
+            </label>
           )}
 
-          <div>
-            <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-              {t.newRequestTitleLabel}
-            </label>
+          <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+            <span className="block">{t.newRequestTitleLabel}</span>
             <input
               type="text"
               required
@@ -471,12 +482,10 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
               placeholder={t.newRequestTitlePlaceholder}
               className="body-6 w-full rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
             />
-          </div>
+          </label>
 
-          <div>
-            <label className="caption-4 mb-1.5 block text-[var(--pl-text-secondary)]">
-              {t.newRequestOutcomeLabel}
-            </label>
+          <label className="caption-4 block space-y-1.5 text-[var(--pl-text-secondary)]">
+            <span className="block">{t.newRequestOutcomeLabel}</span>
             <textarea
               required
               rows={3}
@@ -485,7 +494,52 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
               placeholder={t.newRequestOutcomePlaceholder}
               className="body-6 w-full resize-y rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-inset)] px-3 py-2 leading-relaxed text-[var(--pl-text-primary)] placeholder:text-[var(--pl-text-faint)] focus:border-[var(--pl-ring-focus)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
             />
-          </div>
+          </label>
+
+          {related === "unavailable" ? (
+            <p role="status" className="caption-5 text-[var(--pl-text-muted)]">
+              {t.newReqRelatedUnavailable}
+            </p>
+          ) : (
+            related.length > 0 && (
+              <div
+                role="status"
+                className="rounded-xl border border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] px-3 py-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="caption-4 font-semibold text-[var(--pl-badge-warn-text)]">
+                    {t.newReqRelatedTitle}
+                  </span>
+                  <span className="caption-5 text-[var(--pl-badge-warn-text)]">
+                    {t.newReqRelatedHint}
+                  </span>
+                </div>
+                <ul className="mt-1.5 space-y-1.5">
+                  {related.map((item) => (
+                    <li
+                      key={`${item.origin}:${item.id}:${item.nodeId ?? ""}`}
+                      className="caption-4 break-words"
+                    >
+                      <span className="font-medium text-[var(--pl-badge-warn-text)]">
+                        {relatedLabels[item.kind]}
+                        {item.resolved ? ` · ${t.journalResolvedBadge}` : ""}
+                        {item.maybeOutdated ? ` · ${t.newReqRelatedOutdated}` : ""}
+                        {item.origin === "journal" && item.kind === "delivered"
+                          ? ` · ${t.newReqRelatedElsewhere}`
+                          : ""}
+                      </span>{" "}
+                      <span className="text-[var(--pl-text-primary)]">{item.title}</span>
+                      {item.detail && (
+                        <span className="line-clamp-2 text-[var(--pl-text-secondary)]">
+                          {item.detail}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
+          )}
 
           <div>
             <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -638,14 +692,15 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {runners.map((runner) => {
                   const active = selectedRunnerId === runner.id;
-                  const statusLabel =
-                    runner.kind === "terminal" && runner.available
-                      ? t.newRequestRunnerTerminalLive
-                      : runner.kind === "orca" && runner.available
-                        ? t.newRequestRunnerOrcaBadge
-                        : runner.available
-                          ? t.newRequestRunnerAvailable
-                          : t.newRequestRunnerUnavailable;
+                  const statusLabel = !runner.available
+                    ? t.newRequestRunnerUnavailable
+                    : runner.repoCommand
+                      ? t.runnerFromRepo
+                      : runner.kind === "terminal"
+                        ? t.newRequestRunnerTerminalLive
+                        : runner.kind === "orca"
+                          ? t.newRequestRunnerOrcaBadge
+                          : t.newRequestRunnerAvailable;
                   return (
                     <button
                       key={runner.id}
@@ -653,7 +708,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
                       disabled={!runner.available}
                       onClick={() => {
                         setSelectedRunnerId(runner.id);
-                        savePreferredRunnerId(runner.id);
+                        rememberRunner(runner);
                       }}
                       className={`motion-surface flex flex-col rounded-xl border p-3 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] ${
                         !runner.available
@@ -669,26 +724,28 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
                         </span>
                         <span
                           className={`caption-4 shrink-0 rounded-full border px-2 py-0 ${
-                            runner.kind === "terminal" && runner.available
-                              ? "border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] text-[var(--pl-badge-success-text)]"
-                              : runner.kind === "orca" && runner.available
-                                ? "border-[var(--pl-badge-info-border)] bg-[var(--pl-badge-info-bg)] text-[var(--pl-badge-info-text)]"
-                                : runner.available
-                                  ? "border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] text-[var(--pl-text-secondary)]"
-                                  : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-faint)]"
+                            runner.repoCommand && runner.available
+                              ? "border-[var(--pl-badge-warn-border)] bg-[var(--pl-badge-warn-bg)] text-[var(--pl-badge-warn-text)]"
+                              : runner.kind === "terminal" && runner.available
+                                ? "border-[var(--pl-badge-success-border)] bg-[var(--pl-badge-success-bg)] text-[var(--pl-badge-success-text)]"
+                                : runner.kind === "orca" && runner.available
+                                  ? "border-[var(--pl-badge-info-border)] bg-[var(--pl-badge-info-bg)] text-[var(--pl-badge-info-text)]"
+                                  : runner.available
+                                    ? "border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] text-[var(--pl-text-secondary)]"
+                                    : "border-[var(--pl-border)] bg-[var(--pl-surface)] text-[var(--pl-text-faint)]"
                           }`}
                         >
                           {statusLabel}
                         </span>
                       </div>
-                      <span className="caption-5 mt-1 line-clamp-1 font-mono text-[var(--pl-text-faint)]">
-                        {runner.resolvedPath ?? runner.bin ?? runner.kind}
-                      </span>
                     </button>
                   );
                 })}
               </div>
             )}
+            <div className="mt-2 space-y-1">
+              <RunnerNote runner={selectedRunner} model={selectedModel} leftOut={leftOut} t={t} />
+            </div>
           </div>
 
           {selectedRunner?.supportsModelSelection && (
@@ -744,33 +801,29 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
             </div>
           )}
 
-          {contextSnap && (
+          {contextSnap && (goesAlong || contextAtRisk) && (
             <div
-              className={`rounded-xl border px-3 py-2.5 ${
-                contextSnap.health.status === "drifted"
+              className={`space-y-1.5 rounded-xl border px-3 py-2.5 ${
+                contextAtRisk
                   ? "border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)]"
                   : "border-[var(--pl-border)] bg-[var(--pl-surface)]"
               }`}
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="caption-4 font-semibold text-[var(--pl-text-primary)]">
-                  {t.newReqContextBannerTitle} · {t.contextRevLabel}:{" "}
-                  <span className="font-mono">{contextSnap.contextHash}</span>
-                </span>
-                <span className="caption-5 font-mono text-[var(--pl-text-muted)] tabular-nums">
-                  {contextSnap.health.metrics.enabledInvariantCount} {t.newReqContextRulesSuffix} ·{" "}
-                  {contextSnap.health.metrics.lockedDecisionCount} {t.newReqContextDecisionsSuffix}{" "}
-                  · {contextSnap.health.metrics.acceptedContractCount}{" "}
-                  {t.newReqContextBaselinesSuffix} · ~{contextSnap.compiledPacket.estimatedTokens}/
-                  {contextSnap.compiledPacket.budgetTokens}t
-                </span>
-              </div>
-              {contextSnap.health.status === "drifted" && (
-                <div className="mt-1.5 space-y-1.5">
+              {goesAlong && (
+                <p className="caption-5 text-[var(--pl-text-secondary)] tabular-nums">
+                  {t.newReqContextBannerTitle}: {contextSnap.health.metrics.ruleCount}{" "}
+                  {t.newReqContextRulesSuffix} · {contextSnap.health.metrics.lockedDecisionCount}{" "}
+                  {t.newReqContextDecisionsSuffix} ·{" "}
+                  {contextSnap.health.metrics.acceptedContractCount}{" "}
+                  {t.newReqContextBaselinesSuffix}
+                </p>
+              )}
+              {contextAtRisk && (
+                <div className="space-y-1.5">
                   <p className="caption-5 text-[var(--pl-badge-danger-text)]">
-                    {t.newReqContextDriftWarn}
+                    {rulesUnreadable ? t.newReqRulesUnreadableWarn : t.newReqContextDriftWarn}
                   </p>
-                  {contextSnap.config.driftPolicy === "block" && (
+                  {contextBlocksDispatch && (
                     <label className="caption-5 flex cursor-pointer items-center gap-1.5 font-medium text-[var(--pl-badge-danger-text)]">
                       <input
                         type="checkbox"
@@ -787,7 +840,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
           )}
 
           {error && (
-            <div className="caption-4 rounded-lg border border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] px-3 py-2 text-[var(--pl-badge-danger-text)]">
+            <div className="caption-4 whitespace-pre-line rounded-lg border border-[var(--pl-badge-danger-border)] bg-[var(--pl-badge-danger-bg)] px-3 py-2 text-[var(--pl-badge-danger-text)]">
               {error}
             </div>
           )}
@@ -796,7 +849,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
         <div className="flex items-center justify-end gap-2 border-t border-[var(--pl-border)] bg-[var(--pl-surface)] px-6 py-4">
           <button
             type="button"
-            onClick={onClose}
+            onClick={requestClose}
             className="motion-surface button-xsm rounded-lg border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-3 py-2 text-[var(--pl-text-secondary)] hover:border-[var(--pl-border-strong)] hover:text-[var(--pl-text-primary)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
           >
             {t.cancel}
@@ -807,9 +860,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
               submitting ||
               !title.trim() ||
               !expectedOutcome.trim() ||
-              (contextSnap?.config.driftPolicy === "block" &&
-                contextSnap?.health.status === "drifted" &&
-                !forceDispatch)
+              (contextBlocksDispatch && !forceDispatch)
             }
             className="motion-surface button-xsm rounded-lg border border-[var(--pl-cta-border)] bg-[var(--pl-cta-bg)] px-3 py-2 text-[var(--pl-cta-text)] hover:bg-[var(--pl-cta-hover)] active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -817,6 +868,7 @@ export const NewRequirementModal: React.FC<NewRequirementModalProps> = ({
           </button>
         </div>
       </form>
+      {leaving.asking && <UnsavedPrompt t={t} onKeep={leaving.keep} onDiscard={leaving.discard} />}
     </div>
   );
 };
