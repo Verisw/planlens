@@ -44,7 +44,9 @@ import {
   generateCodexConfigTomlSnippet,
   type HookScope,
   type HookTarget,
+  listHookInstalls,
   planHookFiles,
+  removeHookFiles,
   TERMINALS,
   type TerminalName,
   writeHookFiles,
@@ -155,7 +157,7 @@ const INTERRUPTED_EXIT_CODE = 130;
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const HELP_TEXT = `planlens — The local console for the rules and guardrails of a long project
+const HELP_TEXT = `planlens — Keeps a long project built with AI on track: management, progress and coordination in one place
 
 Usage:
   planlens [open] [--port 4310] [--plan plan.md] [--no-open] [--readonly]
@@ -167,7 +169,7 @@ Usage:
   planlens wait [--port 4310] [--plan plan.md] [--no-open] [--json] [--timeout <sec>]
   planlens note "<message>" [--node <id>] [--port 4310]
   planlens run [--node <id>] [--all-changed] [--port 4310] [--plan plan.md] -- <cmd...>
-  planlens hook <post-tool|notify|session-start|stop|install> [--target <terminal>] [--global] [--print] [--cmd "<prefix>"] [--port 4310]
+  planlens hook <post-tool|notify|session-start|stop|install|remove> [--target <terminal>] [--global] [--print] [--cmd "<prefix>"] [--port 4310]
   planlens verify [<milestone or example>...] [--force]
   planlens verify --cmd "<cmd>" [--node <id>] [--all-changed] [--force]
   planlens context [--sync] [--node <id>] [--json] [--plan plan.md] [--lang zh|en]
@@ -226,6 +228,7 @@ Commands:
                        commands that already ran in this project on this computer are run that way
             install: merge hooks into detected/selected terminal configs. They speak up from the
                      next session on, with --global in every project that uses PlanLens
+            remove: take them out again and leave everybody else's settings as they are
   verify    With ids: run the check of a milestone and the examples made for it, or one example.
             Without: whatever has no result for the code as it is now and may run by itself.
             A milestone's passed result for exactly the same code is reused. Exits 1 if anything
@@ -278,7 +281,7 @@ Options:
   --all-changed   Attach verification evidence to all nodes with changed files
                   (or record a project-level run if 0 nodes have changed files)
   --target <t>    Terminal for hooks: auto|all|claude|codex|antigravity|gemini|cursor
-  --global        Install hooks for every project on this computer (hook install)
+  --global        The hooks for every project on this computer (hook install / hook remove)
   --print         Print generated hook config JSON without writing disk (hook install)
   --sync          Write compiled context pack to .planlens/context-pack.md (context)
   --id <id>       The rule to change (rule set)
@@ -1956,9 +1959,64 @@ async function runHook(params: {
       }
       return 0;
     }
+    case "remove": {
+      const root = params.project ?? findProjectRoot(params.typedIn) ?? params.typedIn;
+      const { scope } = params;
+      const say = (chinese: string, english: string) =>
+        console.log(params.locale === "zh" ? chinese : english);
+      const terminals =
+        params.target === "auto" || params.target === "all" ? TERMINALS : [params.target];
+      const { removed, unreadable } = removeHookFiles(root, terminals, scope);
+      if (removed.length === 0 && unreadable.length === 0) {
+        say("这里没有装 PlanLens 钩子。", "There are no PlanLens hooks here.");
+      }
+      if (removed.length > 0) {
+        const records = [path.join(root, ".planlens"), sharedFolder(root)].filter(
+          (folder) => folder !== null && existsSync(folder),
+        );
+        say(
+          `已拆掉 PlanLens 钩子：${removed.join("、")}。别的设置没动。`,
+          `Took the PlanLens hooks out of ${removed.join(", ")}. Other settings are as they were.`,
+        );
+        if (records.length > 0) {
+          say(
+            `规矩和记录还留着，想一起删掉就删：${records.join("、")}`,
+            `The rules and records are kept. To delete them as well, delete: ${records.join(", ")}`,
+          );
+        }
+      }
+      if (unreadable.length > 0) {
+        say(
+          `这些文件格式有错，读不了，没有动：${unreadable.join("、")}。改好后再运行一次，或者自己删掉里面带 hook 和 --target 的几条。`,
+          `These files cannot be read as JSON and were left alone: ${unreadable.join(", ")}. Repair them and run this again, or delete the entries with "hook" and "--target" yourself.`,
+        );
+      }
+      const left = new Set(
+        listHookInstalls(root)
+          .filter(({ terminal }) => terminals.includes(terminal))
+          .map(({ installed }) => installed),
+      );
+      if (left.has("global")) {
+        say(
+          "给整台电脑装的还在，加上 --global 再运行一次。",
+          "The hooks for the whole computer are still there. Run it again with --global.",
+        );
+      }
+      if (left.has("project")) {
+        say(
+          scope === "global"
+            ? "这个项目自己的还在，不带 --global 再运行一次。"
+            : "这个项目主目录里的还在，到那里再运行一次。",
+          scope === "global"
+            ? "The hooks of this project are still there. Run it again without --global."
+            : "The hooks in the main checkout of this project are still there. Run it again in there.",
+        );
+      }
+      return unreadable.length > 0 ? 1 : 0;
+    }
     default:
       throw new Error(
-        `Unknown hook subcommand: "${params.subcommand ?? ""}". Expected "post-tool", "notify", "session-start", "stop", or "install".`,
+        `Unknown hook subcommand: "${params.subcommand ?? ""}". Expected "post-tool", "notify", "session-start", "stop", "install", or "remove".`,
       );
   }
 }

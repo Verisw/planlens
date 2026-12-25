@@ -1,10 +1,13 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -107,6 +110,98 @@ describe("installing the hooks", () => {
     const antigravity = project.json(PROJECT_FILES.antigravity);
     expect(antigravity.team).toEqual({ PreInvocation: [other] });
     expect(antigravity.planlens).toBeDefined();
+  });
+
+  it("takes them out again and leaves the rest as it was", () => {
+    const other = { hooks: [{ type: "command", command: "echo mine" }] };
+    const kept = {
+      [PROJECT_FILES.gemini]: { theme: "dark", hooks: { SessionStart: [other] } },
+      [PROJECT_FILES.antigravity]: { team: { PreInvocation: [other] } },
+      [PROJECT_FILES.cursor]: { version: 1, hooks: { stop: [{ command: "echo mine" }] } },
+    };
+    for (const [file, content] of Object.entries(kept)) project.write(file, content);
+    project.write("AGENTS.md", "# Ours\n\nKeep it simple.\n");
+    install("--target", "all");
+    install("--target", "claude", "--global");
+
+    const { stdout } = project.cli(["hook", "remove"]);
+    for (const [file, content] of Object.entries(kept)) expect(project.json(file)).toEqual(content);
+    expect(read("AGENTS.md")).toBe("# Ours\n\nKeep it simple.\n");
+    for (const file of [PROJECT_FILES.claude, PROJECT_FILES.codex]) {
+      expect(existsSync(path.join(project.dir, file)), file).toBe(false);
+      expect(stdout).toContain(file);
+    }
+    expect(stdout).toContain(path.join(project.dir, ".planlens"));
+    expect(stdout).toContain("--global");
+    expect(listHookInstalls(project.dir).filter(({ installed }) => installed)).toMatchObject([
+      { terminal: "claude", installed: "global" },
+    ]);
+
+    expect(project.cli(["hook", "remove", "--global"]).stdout).toContain("settings.json");
+    expect(listHookInstalls(project.dir).filter(({ installed }) => installed)).toEqual([]);
+    expect(project.cli(["hook", "remove"]).stdout).toContain("没有装");
+  });
+
+  it("takes out only those it is asked to, whatever the program was called", () => {
+    install("--target", "all", "--cmd", "pl");
+    expect(read(PROJECT_FILES.cursor)).toContain("pl hook stop");
+    project.cli(["hook", "remove", "--target", "cursor"]);
+    expect(existsSync(path.join(project.dir, PROJECT_FILES.cursor))).toBe(false);
+    expect(read(PROJECT_FILES.codex)).toContain("pl hook stop");
+    expect(read("AGENTS.md")).toContain("PlanLens");
+
+    project.cli(["hook", "remove"]);
+    expect(listHookInstalls(project.dir).filter(({ installed }) => installed)).toEqual([]);
+    expect(existsSync(path.join(project.dir, "AGENTS.md"))).toBe(false);
+  });
+
+  it("is not stopped by a file it cannot read, and names one that still has our hooks", () => {
+    install("--target", "all");
+    const broken = {
+      [PROJECT_FILES.gemini]: '{ "theme": "dark" // mine\n}',
+      [PROJECT_FILES.cursor]: `${read(PROJECT_FILES.cursor)},`,
+    };
+    for (const [file, text] of Object.entries(broken)) {
+      writeFileSync(path.join(project.dir, file), text);
+    }
+    const { status, stdout } = project.cli(["hook", "remove"]);
+    expect(status).toBe(1);
+    expect(existsSync(path.join(project.dir, PROJECT_FILES.claude))).toBe(false);
+    for (const [file, text] of Object.entries(broken)) expect(read(file)).toBe(text);
+    expect(stdout).toMatch(/读不了.*\.cursor\/hooks\.json/);
+    expect(stdout).not.toContain(PROJECT_FILES.gemini);
+  });
+
+  it("lets git see a file of that name again once no checkout has ours", () => {
+    const exclude = path.join(project.dir, ".git", "info", "exclude");
+    const before = readFileSync(exclude, "utf8");
+    install("--target", "all");
+    const other = `${project.dir}-other`;
+    project.git("worktree", "add", "-q", "-b", "other", other);
+    try {
+      mkdirSync(path.join(other, ".codex"));
+      writeFileSync(path.join(other, PROJECT_FILES.codex), read(PROJECT_FILES.codex));
+      project.cli(["hook", "remove"]);
+      expect(readFileSync(exclude, "utf8")).toContain(`\n/${PROJECT_FILES.codex}\n`);
+      expect(readFileSync(exclude, "utf8")).not.toContain(PROJECT_FILES.cursor);
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+    install("--target", "codex");
+    project.cli(["hook", "remove"]);
+    expect(readFileSync(exclude, "utf8")).toBe(before);
+  });
+
+  it("changes only what is in a linked settings file, never the link", () => {
+    const dotfiles = path.join(home, "dotfiles.json");
+    writeFileSync(dotfiles, "{}");
+    mkdirSync(path.join(home, ".claude"));
+    symlinkSync(dotfiles, path.join(home, ".claude", "settings.json"));
+    install("--target", "claude", "--global");
+    expect(readFileSync(dotfiles, "utf8")).toContain("hook session-start");
+    project.cli(["hook", "remove", "--global"]);
+    expect(lstatSync(path.join(home, ".claude", "settings.json")).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(dotfiles, "utf8"))).toEqual({});
   });
 
   it("hides its own files from git and names those that git still sees", () => {

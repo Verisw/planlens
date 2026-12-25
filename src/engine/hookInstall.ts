@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { hideFromGit, isIgnored, isTracked, keepRecordsPrivate } from "./gitExclude.js";
+import { hideFromGit, isIgnored, isTracked, keepRecordsPrivate, showToGit } from "./gitExclude.js";
 import { sharedFolder } from "./journal.js";
 import { markProject } from "./projectRoot.js";
 import { atomicWriteJson, atomicWriteText } from "./schema.js";
@@ -166,6 +166,14 @@ export function generateHooks(
 /** The folder of a checkout can have any name; then the end of the command tells. */
 const OWN_HOOK_RE =
   /(?:planlens.*|\bdist[\\/]cli\.js["']?(?=.*\s--target\s))\shook\s+([a-z][a-z-]*\b.*)$/;
+/** With --cmd the program can have any name, too. */
+const RENAMED_HOOK_RE = new RegExp(
+  `\\shook\\s+([a-z-]+\\s+--target\\s+(?:${TERMINALS.join("|")})\\b.*)$`,
+);
+
+/** What one of our hooks does, without the path of the program; undefined for everybody else's. */
+const readOwnHook = (command: string): string | undefined =>
+  (OWN_HOOK_RE.exec(command) ?? RENAMED_HOOK_RE.exec(command))?.[1];
 
 function commandsIn(entries: unknown): string[] {
   if (!Array.isArray(entries)) return [];
@@ -181,7 +189,7 @@ function withoutOwnHooks(entries: unknown[], commands: Set<string>): unknown[] {
   const isOwn = (value: unknown) =>
     isRecord(value) &&
     typeof value.command === "string" &&
-    (commands.has(value.command) || OWN_HOOK_RE.test(value.command));
+    (commands.has(value.command) || readOwnHook(value.command) !== undefined);
   return entries.flatMap((entry) => {
     if (isOwn(entry)) return [];
     if (!isRecord(entry) || !Array.isArray(entry.hooks) || !entry.hooks.some(isOwn)) {
@@ -252,6 +260,12 @@ export function mergeAgentsMd(existingText: string, block: string): string {
     return `${block}\n`;
   }
   return `${trimmed}\n\n${block}\n`;
+}
+
+/** The text without our block, or null when there is none in it. */
+function withoutAgentsBlock(text: string): string | null {
+  const start = text.indexOf(PLANLENS_BLOCK_START);
+  return start !== -1 && text.indexOf(PLANLENS_BLOCK_END) > start ? mergeAgentsMd(text, "") : null;
 }
 
 export function generateCodexConfigTomlSnippet(commandPrefix = planlensCommand()): string {
@@ -353,6 +367,8 @@ function git(cwd: string, args: string[]): string | null {
   }
 }
 
+const HIDDEN_HOOKS = "PlanLens hooks on this computer";
+
 /** Hook settings belong to this computer. Returns the labels git still sees. */
 function keepOutOfCommits(root: string, files: HookFile[]): string[] {
   if (sharedFolder(root) === null) return [];
@@ -360,7 +376,7 @@ function keepOutOfCommits(root: string, files: HookFile[]): string[] {
   const own = files
     .filter(({ label, ownFile }) => ownFile && isSeen(label) && !isTracked(root, label))
     .map(({ label }) => label);
-  hideFromGit(root, own, "PlanLens hooks on this computer");
+  hideFromGit(root, own, HIDDEN_HOOKS);
   return files.map(({ label }) => label).filter(isSeen);
 }
 
@@ -384,6 +400,67 @@ export function writeHookFiles(root: string, files: HookFile[], scope: HookScope
   );
 }
 
+/** What is left of the settings once ours are gone; empty when nothing else was in them. */
+function withoutOurs(
+  terminal: TerminalName,
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  const { planlens, hooks, ...others } = mergeHooks(terminal, config, {});
+  const rest: Record<string, unknown> = { ...others };
+  if (terminal !== "antigravity" && planlens !== undefined) rest.planlens = planlens;
+  if (isRecord(hooks) ? Object.keys(hooks).length > 0 : hooks !== undefined) rest.hooks = hooks;
+  // Cursor wants a version in the file, which means nothing without hooks.
+  return Object.keys(rest).every((key) => key === "version") ? {} : rest;
+}
+
+/** Leaves no file behind that holds nothing any more. */
+function putBack(file: string, content: Record<string, unknown> | string): void {
+  const isEmpty =
+    typeof content === "string" ? content.trim() === "" : Object.keys(content).length === 0;
+  // A link into a dotfiles repository is the user's; only what it leads to is ours to change.
+  if (isEmpty && !lstatSync(file).isSymbolicLink()) rmSync(file);
+  else if (typeof content === "string") atomicWriteText(realpathSync(file), content);
+  else atomicWriteJson(realpathSync(file), content);
+}
+
+/**
+ * Takes our hooks out again, for whoever stops using PlanLens, and leaves everybody else's settings
+ * as they are. Works everything out before anything is written. Returns the labels of what changed,
+ * and of files with our hooks that nobody can read, which stay as they are.
+ */
+export function removeHookFiles(
+  root: string,
+  terminals: readonly TerminalName[],
+  scope: HookScope,
+): { removed: string[]; unreadable: string[] } {
+  const changes: Array<Pick<HookFile, "label" | "path" | "content">> = [];
+  const unreadable: string[] = [];
+  for (const terminal of terminals) {
+    const { projectFile, globalFile } = SETUPS[terminal];
+    const file = scope === "global" ? globalFile() : path.join(root, ...projectFile.split("/"));
+    const label = scope === "global" ? file : projectFile;
+    let config: Record<string, unknown>;
+    try {
+      config = readJsonObject(file);
+    } catch {
+      if (/\shook\s+[a-z-]+\s+--target\s/.test(readFileSync(file, "utf8"))) unreadable.push(label);
+      continue;
+    }
+    if (ownHookTails(terminal, config).size > 0) {
+      changes.push({ label, path: file, content: withoutOurs(terminal, config) });
+    }
+  }
+  const agentsPath = path.join(root, "AGENTS.md");
+  if (scope === "project" && terminals.includes("codex") && existsSync(agentsPath)) {
+    const content = withoutAgentsBlock(readFileSync(agentsPath, "utf8"));
+    if (content !== null) changes.push({ label: "AGENTS.md", path: agentsPath, content });
+  }
+  for (const { path: file, content } of changes) putBack(file, content);
+  const removed = changes.map(({ label }) => label);
+  if (scope === "project") showToGit(root, removed, HIDDEN_HOOKS);
+  return { removed, unreadable };
+}
+
 export interface HookInstallState {
   terminal: TerminalName;
   label: string;
@@ -398,7 +475,7 @@ function ownHookTails(terminal: TerminalName, config: Record<string, unknown>): 
   return new Set(
     Object.entries(isRecord(events) ? events : {}).flatMap(([event, entries]) =>
       commandsIn(entries).flatMap((command) => {
-        const tail = OWN_HOOK_RE.exec(command)?.[1];
+        const tail = readOwnHook(command);
         return tail ? [`${event} ${tail}`] : [];
       }),
     ),

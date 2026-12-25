@@ -4,10 +4,10 @@
 
 # PlanLens
 
-**The local console for the rules and guardrails of a long project**
+**Keep a long project built with AI on track: management, progress and coordination in one place**
 
-Keep writing code with Claude Code, Codex and other AI tools in your terminal. PlanLens watches four things for you:<br />
-whether every AI has got the rules you gave, whether finished work still works, who is doing what right now, and whether something waits for you.<br />
+Build something with AI for a while and you lose track of what is there and how far it is, and the AI drifts away from what you wanted.<br />
+PlanLens runs on your own computer. Keep writing code with Claude Code, Codex and other AI tools in your terminal, and it keeps track for you.<br />
 A glance at the menu bar or at the page tells you in five seconds.
 
 [English](README.md) · [简体中文](README.zh-CN.md)
@@ -27,42 +27,41 @@ A glance at the menu bar or at the page tells you in five seconds.
 
 ## What It Solves
 
-| Trouble in long projects                                   | What PlanLens does                                                                                                                                                                                          |
-| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The next session has forgotten what you asked for          | Your standing requests become **rules** and reach the AI at the start of every session                                                                                                                      |
-| What was fixed today breaks again next week                | A bug fix leaves an **example** behind: run it like this, this should come out. It runs again whenever the code changes, turns red when it breaks and says what differs                                     |
-| Several AIs work at once and you cannot tell who does what | Everything **in work** hangs below the part of the map it belongs to: what it is, on which branch and when it was last touched. Open the part to see the steps so far                                       |
-| You no longer know how things stand                        | The **home page** says first whether something is broken, then what needs you. On a Mac you need not even open it: a light in the menu bar tells. What the program can find out itself, it does not ask you |
-| You take over a project and cannot see what it does        | An AI reads the code and maps **what works, what is half finished** and what builds on what, so that you see at once which part breaks later                                                                |
-| A new session has to find its way around the project       | Every session starts with one page: the parts, what builds on what and where the code is. The places are checked right then, and what was changed since the map was drawn says so                           |
-| The AI keeps trying what already failed                    | An abandoned approach is kept with its reason as a **dead end**, and later sessions are warned                                                                                                              |
+|                  | Trouble in long projects built with AI                                 | What PlanLens does                                                                                                                                                                                                                                                                                        |
+| ---------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Management**   | The next session has forgotten what you asked for, and the work drifts | Your standing requests become **rules** and reach the AI at the start of every session                                                                                                                                                                                                                    |
+| **Management**   | What was fixed today breaks again next week                            | A bug fix leaves an **example** behind: run it like this, this should come out. It runs again whenever the code changes, turns red when it breaks and says what differs                                                                                                                                   |
+| **Management**   | The AI keeps trying what already failed                                | An abandoned approach is kept with its reason as a **dead end**, and later sessions are warned                                                                                                                                                                                                            |
+| **Progress**     | You no longer know what is built and how far it is                     | The **map** shows the parts, which of them work, which are half finished and what is missing. The **home page** says first whether something is broken, then what needs you. On a Mac you need not even open it: a light in the menu bar tells. What the program can find out itself, it does not ask you |
+| **Progress**     | You take over a project and cannot see what it does                    | An AI reads the code and maps **what works, what is half finished** and what builds on what, so that you see at once which part breaks later                                                                                                                                                              |
+| **Coordination** | Several AIs work at once and you cannot tell who does what             | Everything **in work** hangs below the part of the map it belongs to: what it is, on which branch and when it was last touched. Open the part to see the steps so far                                                                                                                                     |
+| **Coordination** | A new session has to find its way around the project                   | Every session starts with one page: the parts, what builds on what, where the code is and what other branches are working on. The places are checked right then, and what was changed since the map was drawn says so                                                                                     |
 
-No documents to write first, no tasks to set up, and the `AGENTS.md` and `CLAUDE.md` you have stay as they are. All data stays on your computer. PlanLens calls no model itself and has no runtime dependencies.
+Coordination here means one person working with several AIs: PlanLens sees every branch and worktree on this computer, and nothing on anybody else's.
+
+No documents to write first and no tasks to set up. Your `CLAUDE.md` stays as it is; for Codex a short block is added at the end of `AGENTS.md` and taken out again with the hooks. All data stays on your computer. PlanLens calls no model itself and has no runtime dependencies.
 
 ---
 
-## Try It in 3 Seconds (No Git Needed)
+## See the Demo in One Line (Nothing to Install)
 
 ```bash
-git clone https://github.com/Verisw/planlens.git
-cd planlens
-npm install && npm run build
-node dist/cli.js --demo
+npx https://github.com/Verisw/planlens/releases/latest/download/planlens.tgz --demo
 ```
 
-This opens a demo project at `http://127.0.0.1:4310/` and writes no files. You can switch between English and Chinese at the top.
+You need Node.js 18 or newer. This opens a demo project at `http://127.0.0.1:4310/`, writes no files and needs no Git repository. You can switch between English and Chinese at the top.
 
 ## Use It in Your Project
 
 ```bash
+npm install -g https://github.com/Verisw/planlens/releases/latest/download/planlens.tgz
+
 cd /path/to/your/repo
-
-# Install the hooks; it finds the AI tools this project uses
-node /path/to/planlens/dist/cli.js hook install --target auto
-
-# Open the page
-node /path/to/planlens/dist/cli.js open
+planlens hook install --target auto   # finds the AI tools this project uses and installs the hooks
+planlens open                         # opens the page
 ```
+
+To upgrade, run the first line again. To stop using it, run `planlens hook remove` in every project that has the hooks, once more with `--global` if you installed them for the whole computer, and `planlens menubar --remove` if it is in the menu bar; then `npm uninstall -g planlens`. Other settings stay as they are, and it says in which folders the rules and records are kept.
 
 An existing project needs no preparation. To see what is already built, click **Have an AI map what is built** on the page: the AI you choose reads the code, the commits and the documents, draws a graph of the features and what builds on what, and changes nothing. Only what can be used today counts as there. Code that was never connected, is off by default or waits for something else is marked as half finished, with a word on what is missing. The program checks that the code of every part is really there, and points out what nothing but tests mentions. When an AI says that an unfinished part can be used now, that alone does not finish it: its checks have to pass. You need not accept what is already there; from then on the page shows which part was changed and which one broke.
 
@@ -75,7 +74,7 @@ You can also install the hooks once for the whole computer (`--global`) and run 
 ### In the Menu Bar of a Mac
 
 ```bash
-node /path/to/planlens/dist/cli.js menubar --lang en
+planlens menubar --lang en
 ```
 
 <p align="center">
@@ -176,8 +175,6 @@ PlanLens needs no particular terminal. What the hooks can do differs between too
 
 ## Commands
 
-In this table, `planlens` stands for `node /path/to/planlens/dist/cli.js`.
-
 | Command                                                                                                                 | Description                                                                                                                                                                                                                                                                                                                                           |
 | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `planlens` / `planlens open [--port 4310] [--plan plan.md] [--no-open] [--readonly]`                                    | Opens the page on this computer (`127.0.0.1`), or the one that is open already                                                                                                                                                                                                                                                                        |
@@ -206,6 +203,7 @@ In this table, `planlens` stands for `node /path/to/planlens/dist/cli.js`.
 | `planlens memory retract <id> [--reason "<why>"]`                                                                       | Withdraw an attempt or lesson that is out of date                                                                                                                                                                                                                                                                                                     |
 | `planlens memory purge [<id>]`                                                                                          | Erase a password that ended up in PlanLens records                                                                                                                                                                                                                                                                                                    |
 | `planlens hook install --target <auto\|all\|claude\|codex\|antigravity\|gemini\|cursor> [--global]`                     | Installs the hooks; `--global` does so once for the whole computer, and they only speak up in projects where `planlens init` ran                                                                                                                                                                                                                      |
+| `planlens hook remove [--global]`                                                                                       | Takes the hooks out again; other settings stay as they are, and the rules and records are kept                                                                                                                                                                                                                                                        |
 | `planlens note [--node <id>] "<message>"`                                                                               | Sends a progress note to the open page and its terminal                                                                                                                                                                                                                                                                                               |
 
 ---
@@ -253,9 +251,13 @@ There are no numbers yet on what months of use bring. If something gets in your 
 ## Development
 
 ```bash
+git clone https://github.com/Verisw/planlens.git
+cd planlens
 npm install
 npm run smoke    # builds server and page, checks types, runs the CLI check and all tests
 ```
+
+Once it is built, `node dist/cli.js` in place of `planlens` runs it from the source.
 
 The page, the command line and the prompts for agents exist in English and Chinese. Tests check that both have the same keys and that English mode shows no Chinese.
 

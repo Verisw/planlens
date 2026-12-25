@@ -1,7 +1,7 @@
 {
   "name": "planlens",
   "version": "1.0.0",
-  "description": "The local console for the rules and guardrails of a long project built with AI coding agents",
+  "description": "Keeps a long project built with AI coding agents on track: management, progress and coordination in one place",
   "type": "module",
   "license": "GPL-3.0-or-later",
   "author": "Verisw",
