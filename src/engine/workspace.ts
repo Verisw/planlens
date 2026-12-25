@@ -278,7 +278,7 @@ async function readExamples(
  * What was there when the map was drawn, by id: parts in use, and open ones with code of their own.
  * Anybody can write into the plan that something exists, and new work would never be looked at.
  */
-async function findParts(
+export async function findParts(
   cwd: string,
   { nodes, mappedRef }: Blueprint,
   { isGitRepo, baseRef }: Pick<GitSnapshot, "isGitRepo" | "baseRef">,
@@ -315,9 +315,11 @@ export async function loadWorkspaceSnapshot(
     locale?: "zh" | "en";
     /** From a caller that has just read it. */
     code?: CodeState;
+    /** For a brief, which tells nothing of what was written into finished parts: that can be a lot. */
+    isBrief?: boolean;
   } = {},
 ): Promise<ProjectSnapshot> {
-  const { planPath, readonly = false, locale = "zh" } = opts;
+  const { planPath, readonly = false, locale = "zh", isBrief = false } = opts;
   const blueprint = loadBlueprintFromDisk(cwd, planPath);
   const evidence = loadEvidenceFromDisk(cwd);
   const planned = new Set<string | undefined>(blueprint.nodes.map(({ id }) => id));
@@ -342,7 +344,16 @@ export async function loadWorkspaceSnapshot(
     Object.keys(misses).length + moments.length > 0 || evidence.runs.some(isCompared);
   const options = { locale, planPath, isReadonly: readonly, code: opts.code };
   const { examples, code, gap } = await readExamples(cwd, options, isCodeNeeded);
-  const added = git.isGitRepo ? await readAddedLines(cwd, git.files, git.baseRef) : new Map();
+  const sentBack = new Set(
+    (review?.nodeSignoffs ?? []).flatMap((it) => (it.action === "rework" ? it.nodeId : [])),
+  );
+  const isOfOpenPart = matcherOf(
+    blueprint.nodes
+      .filter((it) => sentBack.has(it.id) || !(it.existing || it.iterationId))
+      .flatMap(({ expectedFiles }) => expectedFiles),
+  );
+  const toRead = isBrief ? git.files.filter((file) => isOfOpenPart(file.path)) : git.files;
+  const added = git.isGitRepo ? await readAddedLines(cwd, toRead, git.baseRef) : new Map();
   const findings = await scanChangedFiles(cwd, added);
 
   const changes = await Promise.all(

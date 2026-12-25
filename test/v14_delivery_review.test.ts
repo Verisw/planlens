@@ -152,6 +152,55 @@ describe("a hook that was stopped before it had an answer", () => {
     },
   );
 
+  it("is made up for as soon as somebody writes or the agent goes on, but only once", async () => {
+    const write = (session: string) =>
+      send("claude", { hook_event_name: "UserPromptSubmit", prompt: "Go on", session_id: session });
+    const goOn = { s1: () => write("s1"), s2: () => edit("pkg/deep/util.ts", "s2") };
+    for (const [session, next] of Object.entries(goOn)) {
+      stopNext();
+      await expect(start("compact", session)).rejects.toThrow("stopped");
+      // It could still be at it, for as long as the terminal waits.
+      expect(await next()).toBe("");
+      passTime(20_000);
+      expect(await next()).toBe("");
+      passTime(60_000);
+      expect(await next()).toContain(FAILURE);
+      expect(await next()).toBe("");
+      expect(Object.keys(listDeliveries(project.dir))).toEqual(["claude"]);
+
+      // Where that is too slow as well, nobody has to wait for it with every step.
+      stopNext();
+      await expect(start("compact", session)).rejects.toThrow("stopped");
+      passTime(60_000);
+      stopNext();
+      await expect(next()).rejects.toThrow("stopped");
+      passTime(60_000);
+      expect(await next()).toBe("");
+    }
+  });
+
+  it("does not hold up every call of Antigravity, which asks before each of them", async () => {
+    for (const steps of [0, 1]) {
+      stopNext();
+      await expect(ask(steps)).rejects.toThrow("stopped");
+      passTime(60_000);
+    }
+    expect(await ask(2)).toBe("");
+    // The next part of a long conversation begins anew.
+    expect(await ask(400)).toContain(FAILURE);
+  });
+
+  it("is made up for to a helper with what a helper gets", async () => {
+    const helper = { session_id: "s1", agent_id: "a1", agent_type: "general-purpose" };
+    stopNext();
+    await expect(send("claude", { hook_event_name: "SubagentStart", ...helper })).rejects.toThrow(
+      "stopped",
+    );
+    passTime(60_000);
+    const call = callOf("claude", { hook_event_name: "PostToolUse", ...helper });
+    expect(textOf(await answerToolHook(call, []))).toMatch(/^# Project Memory/);
+  });
+
   it("leaves the brief after a compaction for the next hook", async () => {
     const gemini = (event: string) => send("gemini", { hook_event_name: event, session_id: "g1" });
     await gemini("PreCompress");

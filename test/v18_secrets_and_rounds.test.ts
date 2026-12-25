@@ -25,9 +25,9 @@ afterEach(async () => {
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(isDone: () => boolean | Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 40_000;
   while (!(await isDone())) {
-    if (Date.now() > deadline) throw new Error("Waited 10 seconds in vain");
+    if (Date.now() > deadline) throw new Error("Waited 40 seconds in vain");
     await pause(25);
   }
 }

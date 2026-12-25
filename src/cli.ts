@@ -85,6 +85,7 @@ import { failsOwnCheck, waitsForChoice, whyNotPassed } from "./engine/milestoneC
 import { listMilestones, type Milestone } from "./engine/milestoneIndex.js";
 import { spawnPlanlensWorker } from "./engine/orca.js";
 import { readMisses } from "./engine/passNotes.js";
+import { tellPlanElsewhere } from "./engine/planElsewhere.js";
 import { runMapCommand } from "./engine/projectMap.js";
 import { maintainProjectMemory } from "./engine/projectMemory.js";
 import {
@@ -1327,6 +1328,9 @@ async function runStatus(params: {
     console.log(maskedJson(params.cwd, snapshot, 2));
   } else {
     console.log(maskKnownSecrets(params.cwd, formatStatusReport(snapshot, locale)));
+    const isBare = snapshot.nodes.length === 0;
+    const text = isBare && (await tellPlanElsewhere(params.cwd, locale, { command: "status" }));
+    if (text) console.log(`\n${maskKnownSecrets(params.cwd, text)}`);
   }
 
   return needsRepair(snapshot) ? 2 : 0;

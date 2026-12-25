@@ -277,6 +277,32 @@ describe("installing the hooks", () => {
   });
 });
 
+describe("how long a terminal waits for the start of a session", () => {
+  it.each([
+    ["claude", "claude", 10, 60],
+    ["gemini", "gemini", 10_000, 60_000],
+  ] as const)("is too short in what an older version wrote for %s", (_, terminal, old, more) => {
+    const file = PROJECT_FILES[terminal];
+    const state = () => listHookInstalls(project.dir).find((item) => item.terminal === terminal);
+    const setLimit = (limit: number) => {
+      const isStart = (key: string, value: unknown) =>
+        key === "hooks" && Array.isArray(value)
+          ? value.map((hook) =>
+              hook.command?.includes("session-start") ? { ...hook, timeout: limit } : hook,
+            )
+          : value;
+      project.write(file, JSON.stringify(project.json(file), isStart));
+    };
+    install("--target", terminal);
+    expect(state()).toMatchObject({ outdated: false });
+    setLimit(old);
+    expect(state()).toMatchObject({ installed: "project", outdated: true });
+    // Somebody whose computer is slower still knows better.
+    setLimit(more);
+    expect(state()).toMatchObject({ outdated: false });
+  });
+});
+
 describe("a project where only the hooks were installed", () => {
   beforeEach(() => {
     for (const records of [".planlens", ".git/planlens"]) {

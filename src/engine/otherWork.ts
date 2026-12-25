@@ -7,8 +7,7 @@ import { getHeadSha } from "./gitInspector.js";
 import { matcherOf } from "./glob.js";
 import { isFeatureCode } from "./mapGap.js";
 import { isInside, realFolder } from "./projectRoot.js";
-import type { Blueprint, BlueprintNode } from "./schema.js";
-import { loadBlueprintFromDisk } from "./workspace.js";
+import type { BlueprintNode } from "./schema.js";
 
 /**
  * Something that is being done to the project. Mostly on other branches and in other worktrees, where
@@ -153,10 +152,12 @@ async function listCommitted(root: string, head: string, mayNote: boolean): Prom
 interface Worktree {
   folder: string;
   branch?: string;
+  /** The one that was cloned, not one added to it later. */
+  isMain?: true;
 }
 
 /** The one the project is in, all others, and where in them the project is. */
-async function listWorktrees(
+export async function listWorktrees(
   root: string,
 ): Promise<{ prefix: string; own?: Worktree; others: Worktree[] }> {
   const [list, place] = await Promise.all([
@@ -164,10 +165,12 @@ async function listWorktrees(
     askGit(root, ["rev-parse", "--show-toplevel", "--show-prefix"]),
   ]);
   const [top = "", prefix = ""] = place.stdout.split("\n");
-  const all = list.stdout.split("\n\n").flatMap((entry): Worktree[] => {
+  const all = list.stdout.split("\n\n").flatMap((entry, i): Worktree[] => {
     const folder = /^worktree (.+)$/m.exec(entry)?.[1];
     if (!folder || /^(?:bare|prunable)\b/m.test(entry)) return [];
-    return [{ folder, branch: /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1] }];
+    const branch = /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1];
+    // Git names the main one first.
+    return [{ folder, branch, ...(i === 0 ? { isMain: true } : {}) }];
   });
   const isOwn = ({ folder }: Worktree) => realFolder(folder) === realFolder(top);
   return { prefix, own: all.find(isOwn), others: all.filter((tree) => !isOwn(tree)) };
@@ -345,22 +348,4 @@ export function placeWork(
       .sort((a, b) => b.code - a.code || b.all.length - a.all.length);
     return { ...item, nodeIds: touched.map(({ id }) => id) };
   });
-}
-
-/**
- * The map of what the project has, from the worktree it was drawn in. It is kept with the plan
- * there, so an agent in another one would know nothing of it.
- */
-export async function findMapElsewhere(root: string): Promise<Blueprint | undefined> {
-  const { prefix, others } = await listWorktrees(root);
-  const maps = others.flatMap(({ folder }): Blueprint[] => {
-    try {
-      const plan = loadBlueprintFromDisk(path.join(folder, prefix));
-      return plan.mappedRef ? [plan] : [];
-    } catch {
-      return [];
-    }
-  });
-  const [latest] = maps.sort((a, b) => (b.mappedAt ?? "").localeCompare(a.mappedAt ?? ""));
-  return latest;
 }

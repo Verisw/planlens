@@ -97,6 +97,14 @@ function findCheckout(folder: string): { name: string; repository: string } | un
   }
 }
 
+/** The folders that a command goes to, as far as it spells them out. */
+export function listGoals(command: string, cwd: string): string[] {
+  return [...command.matchAll(GOES_RE)]
+    .map((match) => match.slice(1).find(Boolean) ?? "")
+    .filter((goal) => !/[$`*?]/.test(goal) && !goal.startsWith("-"))
+    .map((goal) => path.resolve(cwd, goal.replace(/^~(?=\/|$)/, os.homedir())));
+}
+
 /** The folders where a tool call changes something. */
 function listFolders({ tool_input: input }: Record<string, unknown>, cwd: string): string[] {
   const { file_path: file, path: other, command } = (input ?? {}) as Record<string, unknown>;
@@ -105,10 +113,7 @@ function listFolders({ tool_input: input }: Record<string, unknown>, cwd: string
   const patched = [...cmd.matchAll(PATCHED_RE)].map(([, name = ""]) => name.trim());
   const files = [...edited, ...patched].map((name) => path.dirname(path.resolve(cwd, name)));
   if (files.length > 0 || !WRITES_RE.test(cmd)) return files;
-  const goals = [...cmd.matchAll(GOES_RE)]
-    .map((match) => match.slice(1).find(Boolean) ?? "")
-    .filter((goal) => !/[$`*?]/.test(goal) && !goal.startsWith("-"))
-    .map((goal) => path.resolve(cwd, goal.replace(/^~(?=\/|$)/, os.homedir())));
+  const goals = listGoals(cmd, cwd);
   return goals.length > 0 ? goals.filter((folder) => existsSync(folder)) : [cwd];
 }
 

@@ -17,8 +17,9 @@ import {
   type Milestone,
   renderMilestoneIndex,
 } from "./milestoneIndex.js";
-import { type FoundWork, findMapElsewhere, findWork } from "./otherWork.js";
+import { type FoundWork, findWork } from "./otherWork.js";
 import { describeBrought, describeLostVerdict } from "./ownerVerdicts.js";
+import { type BorrowedPlan, borrowPlan } from "./planElsewhere.js";
 import {
   type HumanNodeState,
   isFinished,
@@ -38,7 +39,8 @@ type Locale = "zh" | "en";
 export interface ResumeNode {
   id: string;
   title: string;
-  state: HumanNodeState | "unknown";
+  /** `open`: not finished, and nobody has said here how far it is. */
+  state: HumanNodeState | "open" | "unknown";
   reason?: string;
 }
 
@@ -60,6 +62,8 @@ export interface ResumeBrief {
   openNodes: ResumeNode[];
   /** Some of them are as they were when the map was drawn: nobody has compared that with the code. */
   hasOldNews?: true;
+  /** Where the plan is kept that some of them are from, when that is another worktree. */
+  planIn?: { folder: string; branch?: string };
   /** What the map of the project does not show; absent when it shows everything. */
   mapGap?: NamedGap;
   /** When the map was last compared with all of the code. */
@@ -91,7 +95,7 @@ const NEXT_STEP_ORDER: Array<HumanNodeState | "failing"> = [
   "blocked_upstream",
 ];
 
-const STATE_LABELS: Record<Locale, Record<HumanNodeState | "failing" | "unknown", string>> = {
+const STATE_LABELS: Record<Locale, Record<ResumeNode["state"] | "failing", string>> = {
   zh: {
     needs_rework: "需要返工",
     failing: "做好了，但现在没过检查",
@@ -104,6 +108,7 @@ const STATE_LABELS: Record<Locale, Record<HumanNodeState | "failing" | "unknown"
     checked: "做完了，检查通过",
     human_accepted: "已验收",
     existing: "已有",
+    open: "没做完",
     unknown: "状态未知",
   },
   en: {
@@ -118,6 +123,7 @@ const STATE_LABELS: Record<Locale, Record<HumanNodeState | "failing" | "unknown"
     checked: "done, its checks pass",
     human_accepted: "accepted",
     existing: "already there",
+    open: "not finished",
     unknown: "status unknown",
   },
 };
@@ -157,11 +163,14 @@ function describeEntry({ event }: JournalEntry, locale: Locale): string {
   }
 }
 
-/** `drawn`: what only the map calls still to be built. Nobody has asked for that yet. */
+/**
+ * `drawn`: what only the map calls still to be built. Nobody has asked for that yet.
+ * `isOpenElsewhere`: something is that is planned in another worktree. It is not the next step here.
+ */
 function pickNextStep(
   nodes: ReconciledNode[],
   broken: BrokenItem[],
-  drawn: ReadonlySet<string>,
+  { drawn, isOpenElsewhere }: { drawn: ReadonlySet<string>; isOpenElsewhere: boolean },
   locale: Locale,
 ): ResumeBrief["nextStep"] {
   const zh = locale === "zh";
@@ -182,7 +191,7 @@ function pickNextStep(
     );
     if (node) return { nodeId: node.id, text: `${node.title} (${safeId(node.id)})${label}` };
   }
-  const isOpen = nodes.some((node) => !isFinished(node));
+  const isOpen = isOpenElsewhere || nodes.some((node) => !isFinished(node));
   return {
     text: zh
       ? `没有${isOpen ? "正在做的" : "未完成的里程碑"}，等负责人提新需求。`
@@ -220,6 +229,29 @@ export function describeOpen(
   return zh
     ? "没有检查，看不出做没做完。补一个 verifyCmd 或例子；命令查不了的，写 look"
     : "nothing checks it, so nobody can tell whether it is done. Add a verifyCmd or an example; for what no command can tell, write look";
+}
+
+/** Adds what is planned in another worktree to what is planned here. */
+function addBorrowed(brief: ResumeBrief, borrowed: BorrowedPlan, zh: boolean): void {
+  const { open, progress, folder, branch } = borrowed;
+  brief.progress = {
+    accepted: brief.progress.accepted + progress.accepted,
+    done: brief.progress.done + progress.done,
+    total: brief.progress.total + progress.total,
+  };
+  if (open.length === 0) return;
+  brief.planIn = { folder, ...(branch ? { branch } : {}) };
+  for (const { id, title, state, missing, sentBack } of open) {
+    if (state !== "open") brief.hasOldNews = true;
+    const said = sentBack?.note ? `${zh ? "：" : ": "}${sentBack.note}` : "";
+    const reason = [
+      sentBack && `${zh ? "负责人打回过" : "the owner sent it back"}${said}`,
+      missing?.replace(/[。.]$/, ""),
+    ]
+      .filter(Boolean)
+      .join(zh ? "；" : "; ");
+    brief.openNodes.push({ id, title, state, ...(reason ? { reason } : {}) });
+  }
 }
 
 /** Words in the code that usually mean that something is missing. */
@@ -278,11 +310,13 @@ export async function buildResumeBrief(
     nodes: [],
   };
   let snapshot: WorkbenchSnapshot | undefined;
+  let borrowed: BorrowedPlan | undefined;
   const elsewhere = findWork(cwd).catch(() => ({ work: [] }));
 
   try {
     snapshot =
-      opts.snapshot ?? (await loadWorkspaceSnapshot(cwd, { planPath: opts.planPath, locale }));
+      opts.snapshot ??
+      (await loadWorkspaceSnapshot(cwd, { planPath: opts.planPath, locale, isBrief: true }));
     plan = snapshot.blueprint;
     brief.mappedAt = snapshot.blueprint.mappedAt;
     brief.project = snapshot.blueprint.title;
@@ -295,9 +329,19 @@ export async function buildResumeBrief(
       done: planned.filter(isFinished).length,
       total: planned.length,
     };
+    if (!snapshot.blueprint.mappedRef) {
+      borrowed = await borrowPlan(cwd, snapshot.blueprint).catch((err: unknown) => {
+        const what = zh
+          ? "项目的计划和图在另一个工作区里，没读出来，做到哪了可能没列全"
+          : "The plan and the map are in another worktree and could not be read, so what is built and what is open may be incomplete here";
+        brief.warnings.push(`${what}${zh ? "：" : ": "}${errorText(err)}`);
+        return undefined;
+      });
+    }
     const drawn = new Set(
       plan.nodes.filter(({ existing }) => existing === false).map(({ id }) => id),
     );
+    const isOpenElsewhere = borrowed !== undefined && borrowed.open.length > 0;
     const gap = await findMapGap(cwd, snapshot.blueprint, snapshot.git.headSha);
     if (gap) brief.mapGap = nameGap(gap, snapshot.nodes);
     const lost = (snapshot.lostVerdicts ?? []).map((item) => describeLostVerdict(item, zh));
@@ -315,7 +359,7 @@ export async function buildResumeBrief(
               ? "负责人打回或驳回过的内容已不在计划里，先放回计划并处理。"
               : "Work the owner sent back or rejected is missing from the plan; put it back and deal with it first.",
           }
-        : pickNextStep(snapshot.nodes, broken, drawn, locale);
+        : pickNextStep(snapshot.nodes, broken, { drawn, isOpenElsewhere }, locale);
     for (const node of snapshot.nodes) {
       if (!isFinished(node)) {
         const isAsDrawn = node.humanState === "waiting" || node.humanState === "unfinished";
@@ -341,6 +385,7 @@ export async function buildResumeBrief(
         brief.pendingDecisions.push({ id: item.id, nodeId: node.id, statement: item.statement });
       }
     }
+    if (borrowed) addBorrowed(brief, borrowed, zh);
   } catch (err: unknown) {
     brief.warnings.push(
       `${zh ? "项目状态读取失败" : "Project state could not be read"}: ${errorText(err)}`,
@@ -412,21 +457,18 @@ export async function buildResumeBrief(
   brief.milestones = listMilestones(plan, journal.entries);
   if (snapshot) {
     const { blueprint } = snapshot;
-    // What it says is compared with the code of this worktree, so it cannot mislead here.
-    const map = blueprint.mappedRef
-      ? undefined
-      : await findMapElsewhere(cwd).catch(() => undefined);
-    if (map) {
-      const own = new Set(plan.nodes.map(({ id }) => id));
-      const parts = map.nodes.filter(({ id, existing }) => existing && !own.has(id));
+    if (borrowed) {
+      const { plan: other, nodes: parts } = borrowed;
       const nodes = [...parts, ...plan.nodes];
-      const edges = [...map.edges, ...blueprint.edges];
-      brief.milestones = listMilestones({ ...plan, nodes, edges }, journal.entries);
-      brief.mappedAt = map.mappedAt;
-      if (own.size === 0) brief.project = map.title;
-      brief.goal ||= map.goal ?? "";
+      const edges = [...other.edges, ...blueprint.edges];
+      const iterations = [...(other.iterations ?? []), ...(plan.iterations ?? [])];
+      brief.milestones = listMilestones({ nodes, edges, iterations }, journal.entries);
+      brief.mappedAt = other.mappedAt;
+      if (plan.nodes.length === 0) brief.project = other.title;
+      brief.goal ||= other.goal ?? "";
     }
-    const known = { ...snapshot, blueprint: map ?? blueprint };
+    // What a plan says is compared with the code of this worktree, so it cannot mislead here.
+    const known = { ...snapshot, blueprint: borrowed?.plan ?? blueprint };
     brief.milestones = await checkMilestones(cwd, brief.milestones, known).catch(
       () => brief.milestones,
     );
@@ -507,7 +549,7 @@ const brokenSections = (broken: BrokenItem[], max: number, locale: Locale): Sect
   });
 
 function openSection(
-  { openNodes: nodes, hasOldNews }: Pick<ResumeBrief, "openNodes" | "hasOldNews">,
+  { openNodes: nodes, hasOldNews, planIn }: ResumeBrief,
   max: number,
   locale: Locale,
 ): Section {
@@ -523,12 +565,22 @@ function openSection(
   const old = zh
     ? "做了一半和未开始的，写的是画图那天的情况，动手前先看代码和别的分支。"
     : "What is half finished or not started is described as it was when the map was drawn: look at the code and the other branches first.";
+  const branch = planIn?.branch
+    ? zh
+      ? `（分支 ${q(planIn.branch, 80)}）`
+      : ` (branch ${q(planIn.branch, 80)})`
+    : "";
+  const elsewhere =
+    planIn &&
+    (zh
+      ? `计划和图存在 ${q(planIn.folder, 240)}${branch}，这里的代码可能不一样。`
+      : `The plan and the map are kept in ${q(planIn.folder, 240)}${branch}. The code here may differ.`);
   // Where nothing is left to change, nothing else would show that the owner can look again.
   const again = zh
     ? "需要返工的，如果代码本来就符合要求，就存一条能看出来的例子跑通它：`example add --node <编号>`。不然没人知道可以复看了。已有的例子写的是旧要求，就改那一条，不要另存。"
     : "Where the code already does what was asked, store an example that shows it and passes: `example add --node <id>`. Otherwise nobody hears that it is ready for another look. Change an example that shows the old requirement instead of adding a second one.";
   const isSentBack = nodes.some(({ state }) => state === "needs_rework");
-  const notes = [...(hasOldNews ? [old] : []), ...(isSentBack ? [again] : [])];
+  const notes = [elsewhere, hasOldNews && old, isSentBack && again].filter(Boolean);
   return notes.length > 0 ? { ...open, note: notes.join("\n") } : open;
 }
 

@@ -8,6 +8,7 @@ import { hasRunHere } from "./knownCommands.js";
 import { findMapGap, findOpenCode, isFeatureCode, type OpenCode } from "./mapGap.js";
 import { listUnused } from "./mapUse.js";
 import { quoteMemoryText, safeId } from "./memoryText.js";
+import { tellPlanElsewhere } from "./planElsewhere.js";
 import type { ReconciledNode } from "./reconciler.js";
 import type { CommandResult } from "./ruleCommands.js";
 import {
@@ -513,6 +514,8 @@ async function showMap({ root, locale, planPath }: MapCall): Promise<CommandResu
       return inHand.has(node.id) ? work : node;
     });
   if (drawn.length === 0) {
+    const text = await tellPlanElsewhere(root, locale, { command: "map show", isMapOnly: true });
+    if (text) throw new MapProblem(text);
     throw new MapProblem(
       locale === "zh"
         ? "还没有图。运行 planlens map 看怎么画。"

@@ -48,6 +48,12 @@ interface TerminalSetup {
 
 const inHome = (...parts: string[]) => path.join(os.homedir(), ...parts);
 
+/**
+ * An agent whose hook is cut off begins without knowing anything of the project. In a large one, on
+ * a busy computer, the answer has taken more than ten seconds.
+ */
+export const START_LIMIT_S = 30;
+
 const SETUPS: Record<TerminalName, TerminalSetup> = {
   claude: {
     label: "Claude Code",
@@ -57,9 +63,9 @@ const SETUPS: Record<TerminalName, TerminalSetup> = {
     globalFile: () =>
       path.join(process.env.CLAUDE_CONFIG_DIR || inHome(".claude"), "settings.json"),
     events: (command) => ({
-      SessionStart: [{ hooks: [command("session-start", { timeout: 10 })] }],
-      SubagentStart: [{ hooks: [command("session-start", { timeout: 10 })] }],
-      UserPromptSubmit: [{ hooks: [command("session-start", { timeout: 10 })] }],
+      SessionStart: [{ hooks: [command("session-start", { timeout: START_LIMIT_S })] }],
+      SubagentStart: [{ hooks: [command("session-start", { timeout: START_LIMIT_S })] }],
+      UserPromptSubmit: [{ hooks: [command("session-start", { timeout: START_LIMIT_S })] }],
       PostToolUse: [
         { matcher: "Edit|Write|MultiEdit|Bash|Agent|Task", hooks: [command("post-tool")] },
       ],
@@ -76,7 +82,7 @@ const SETUPS: Record<TerminalName, TerminalSetup> = {
     globalFile: () => path.join(process.env.CODEX_HOME || inHome(".codex"), "hooks.json"),
     events: (command) => {
       // 0 lifts Codex's default cap, which would replace a long summary with a file path.
-      const start = command("session-start", { timeout: 10, additionalContextLimit: 0 });
+      const start = command("session-start", { timeout: START_LIMIT_S, additionalContextLimit: 0 });
       return {
         SessionStart: [{ hooks: [start] }],
         SubagentStart: [{ hooks: [start] }],
@@ -93,7 +99,7 @@ const SETUPS: Record<TerminalName, TerminalSetup> = {
     globalFile: () => inHome(".gemini", "config", "hooks.json"),
     events: (command) => ({
       // Its SessionStart does not fire for resumed conversations; this runs before every model call.
-      PreInvocation: [command("session-start", { timeout: 10 })],
+      PreInvocation: [command("session-start", { timeout: START_LIMIT_S })],
       PostToolUse: [
         {
           matcher: "run_command|write_file|edit_file",
@@ -111,7 +117,9 @@ const SETUPS: Record<TerminalName, TerminalSetup> = {
     globalFile: () => inHome(".gemini", "settings.json"),
     events: (command) => {
       // Gemini CLI counts timeouts in milliseconds.
-      const start = () => [{ hooks: [command("session-start", { timeout: 10_000 })] }];
+      const start = () => [
+        { hooks: [command("session-start", { timeout: START_LIMIT_S * 1_000 })] },
+      ];
       return {
         SessionStart: start(),
         // SessionStart does not fire after compaction, so these two bring the summary back.
@@ -175,14 +183,18 @@ const RENAMED_HOOK_RE = new RegExp(
 const readOwnHook = (command: string): string | undefined =>
   (OWN_HOOK_RE.exec(command) ?? RENAMED_HOOK_RE.exec(command))?.[1];
 
-function commandsIn(entries: unknown): string[] {
+function hooksIn(entries: unknown): Array<{ command: string; timeout?: unknown }> {
   if (!Array.isArray(entries)) return [];
   return entries.flatMap((entry) => {
     if (!isRecord(entry)) return [];
-    if (typeof entry.command === "string") return [entry.command];
-    return commandsIn(entry.hooks);
+    if (typeof entry.command === "string") {
+      return [{ command: entry.command, timeout: entry.timeout }];
+    }
+    return hooksIn(entry.hooks);
   });
 }
+
+const commandsIn = (entries: unknown): string[] => hooksIn(entries).map(({ command }) => command);
 
 /** Drops hooks written by an earlier install (moved checkout, old command), keeps everyone else's. */
 function withoutOwnHooks(entries: unknown[], commands: Set<string>): unknown[] {
@@ -469,14 +481,21 @@ export interface HookInstallState {
   outdated: boolean;
 }
 
-/** `event action flags` of each of our hooks; leaves out the program path, which may differ. */
-function ownHookTails(terminal: TerminalName, config: Record<string, unknown>): Set<string> {
+/**
+ * `event action flags` of each of our hooks, with how long the terminal waits for it. Leaves out the
+ * program path, which may differ.
+ */
+function ownHookTails(
+  terminal: TerminalName,
+  config: Record<string, unknown>,
+): Map<string, number> {
   const events = terminal === "antigravity" ? config.planlens : config.hooks;
-  return new Set(
+  return new Map(
     Object.entries(isRecord(events) ? events : {}).flatMap(([event, entries]) =>
-      commandsIn(entries).flatMap((command) => {
+      hooksIn(entries).flatMap(({ command, timeout }): Array<[string, number]> => {
         const tail = readOwnHook(command);
-        return tail ? [`${event} ${tail}`] : [];
+        const limit = typeof timeout === "number" ? timeout : Number.POSITIVE_INFINITY;
+        return tail ? [[`${event} ${tail}`, limit]] : [];
       }),
     ),
   );
@@ -487,7 +506,7 @@ function readInstall(
   file: string,
   scope: HookScope,
 ): { outdated: boolean } | null {
-  let tails: Set<string>;
+  let tails: Map<string, number>;
   try {
     tails = ownHookTails(terminal, readJsonObject(file));
   } catch {
@@ -498,8 +517,12 @@ function readInstall(
     terminal,
     mergeHooks(terminal, {}, generateHooks(terminal, { prefix: "planlens", scope })),
   );
-  const isSame = tails.size === wanted.size && [...wanted].every((tail) => tails.has(tail));
-  return { outdated: !isSame };
+  const isAsWanted = ([tail, limit]: [string, number]): boolean => {
+    const own = tails.get(tail);
+    // Somebody may have given it more time than that.
+    return own !== undefined && (own >= limit || limit === Number.POSITIVE_INFINITY);
+  };
+  return { outdated: tails.size !== wanted.size || ![...wanted].every(isAsWanted) };
 }
 
 /** The same project in the main checkout, whose hooks Claude Code and Codex also run. */

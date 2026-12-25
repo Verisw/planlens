@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { findAlike, listBegun, listNamed, renderAlike } from "./alike.js";
 import { type BrokenItem, listFailures } from "./brokenWork.js";
 import { interruptChecks } from "./checkTurn.js";
 import { droppedText } from "./deadEnds.js";
@@ -8,7 +9,7 @@ import { noteFinished, notePlaces, noteRequest, noteTask } from "./doing.js";
 import { listUnconfirmed } from "./failedApproach.js";
 import { type FileNote, listFileNotes, listToldNotes } from "./fileNotes.js";
 import { getHeadSha } from "./gitInspector.js";
-import type { TerminalName } from "./hookInstall.js";
+import { START_LIMIT_S, type TerminalName } from "./hookInstall.js";
 import { findMapGap, nameGap } from "./mapGap.js";
 import { quoteMemoryText, safeId } from "./memoryText.js";
 import { describePlanProblem, findPlanProblem } from "./planProblem.js";
@@ -53,6 +54,16 @@ const DISPATCHED = "dispatched";
 const TOLD = "told-";
 /** Raised when failures were compared with the code as it is, which takes a moment. */
 const LOOKED = "looked";
+/** Raised while a brief is worked out. Still there later, the host did not wait for it. */
+const OWED = "owed";
+const START_LIMIT_MS = START_LIMIT_S * 1_000;
+/** Raised whenever the agent is heard of. What is older than that is not from its latest step. */
+const HEARD_OF = "heard-of";
+const BEGUN = "begun-";
+/** Raised when an agent was asked whether a new file is a second version of something. */
+const ASKED = "asked";
+/** What is begun in the meantime belongs to the same thing, or falls under the same question. */
+const ASK_AGAIN_MS = 20 * 60 * 1000;
 
 /** What Claude Code calls the tool that sends out a helper; once it was the second. */
 const HELPER_TOOLS = new Set(["Agent", "Task"]);
@@ -187,7 +198,9 @@ async function deliverOnce(
   write: () => Promise<string>,
 ): Promise<string> {
   if (state && !state.claim(`start-${name}`, REPEAT_MS)) return "";
+  state?.raise(OWED);
   const text = await write();
+  state?.take(OWED);
   state?.claim(`brief-${name}`, 0);
   return text;
 }
@@ -263,6 +276,23 @@ async function briefAfterCompaction(call: HookCall, state: SessionState | null):
   });
 }
 
+/** Whether the host has given up on a brief. Before its limit is over somebody can still be at it. */
+const isCutOff = (state: SessionState): boolean =>
+  state.has(OWED) && !state.has(OWED, START_LIMIT_MS);
+
+/**
+ * The brief that a hook was stopped over. Without it an agent goes on after a compaction and knows
+ * nothing of the project. Tried once, so that a busy computer does not hold up every prompt.
+ */
+async function owedBrief(call: HookCall, state: SessionState | null): Promise<string> {
+  if (!state || !isCutOff(state) || !state.take(OWED)) return "";
+  const text = await (call.payload.agent_id
+    ? helperText(call, state)
+    : briefText(call, state, { isNew: false }));
+  state.claim(`brief-${OWED}`, 0);
+  return text;
+}
+
 /** Keeps what sounds like a standing request, and tells the agent that it is no rule yet. */
 function heardText(call: HookCall, state: SessionState | null, words = ""): string {
   const sentences = findStandingRequests(words);
@@ -320,6 +350,34 @@ function notesText(call: HookCall, state: SessionState, files: string[]): string
     .join("\n");
 }
 
+/** A busy computer takes that long to start a hook after a command is over. */
+const SLACK_MS = 10_000;
+
+/** Files that the tool call has begun. Others only read what somebody has begun just now. */
+function listOwnBegun({ root, payload }: HookCall, state: SessionState, command: string): string[] {
+  const tookMs = payload.duration_ms;
+  const isIts = (bornMs: number): boolean => {
+    if (!command) return true;
+    const ageMs = Date.now() - bornMs;
+    return typeof tookMs === "number" ? ageMs < tookMs + SLACK_MS : !state.has(HEARD_OF, ageMs);
+  };
+  const cwd = textField(payload, "cwd") ?? root;
+  return listBegun(root, listNamed(payload, command), { command, cwd, isIts });
+}
+
+/** Each new file is looked at once by each agent, and never holds up what else there is to say. */
+async function begunText(call: HookCall, state: SessionState, files: string[]): Promise<string> {
+  if (LOOKUP_AGENTS.has(textField(call.payload, "agent_type") ?? "")) return "";
+  const begun = files.filter((file) => state.claim(`${BEGUN}${shortHash(file)}`));
+  // Claimed before it is known whether there is anything to say: another copy of the hook may be
+  // looking at the other files of the same command.
+  if (begun.length === 0 || !state.claim(ASKED, ASK_AGAIN_MS)) return "";
+  const alike = await findAlike(call.root, begun).catch(() => undefined);
+  if (alike) return renderAlike(alike, call.locale);
+  state.take(ASKED);
+  return "";
+}
+
 /** Told once per session, after the check that shows the milestone works without them. */
 function droppedNotes(call: HookCall, nodeId: string): string {
   const state = openMainState(call);
@@ -347,7 +405,11 @@ async function answerAntigravity(call: HookCall, state: SessionState): Promise<H
     payload.rootConversationId !== payload.conversationId;
   const part = String(Math.floor(steps / ANTIGRAVITY_STEPS_PER_BRIEF));
   let brief = "";
-  if (!state.has(`brief-${part}`, ANTIGRAVITY_BRIEF_MS)) {
+  const isSent = state.has(`brief-${part}`, ANTIGRAVITY_BRIEF_MS);
+  // It asks before every model call, and a computer that is too busy must not hold up each of them.
+  const isGivenUp = state.has(`retried-${part}`, ANTIGRAVITY_BRIEF_MS);
+  if (!isSent && !isGivenUp) {
+    if (isCutOff(state)) state.raise(`retried-${part}`);
     brief = await deliverOnce(state, part, async () => {
       const isNew = steps <= 1;
       if (!isNew) state.forget(TOLD);
@@ -364,8 +426,11 @@ async function answerAntigravity(call: HookCall, state: SessionState): Promise<H
     state.claim(`input-${shortHash(words)}`);
   }
   // Its hook after a tool call cannot talk to the agent, so the notes wait for this one.
-  const notes = notesText(call, state, state.takeEditedFiles());
-  const text = joinTexts(planText(call, state), brief, heard, broken, notes);
+  const edited = state.takeEditedFiles();
+  const notes = notesText(call, state, edited);
+  const begun = await begunText(call, state, listBegun(call.root, edited));
+  state.raise(HEARD_OF);
+  const text = joinTexts(planText(call, state), brief, heard, broken, notes, begun);
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : null;
 }
 
@@ -378,6 +443,7 @@ export async function answerSessionHook(call: HookCall): Promise<HookAnswer | nu
     return state && answerAntigravity(call, state);
   }
 
+  state?.raise(HEARD_OF);
   const event = eventOf(payload);
   const words = textField(payload, "prompt");
   if (state && words) noteRequest(state, call.home, words);
@@ -385,8 +451,9 @@ export async function answerSessionHook(call: HookCall): Promise<HookAnswer | nu
   if (event !== "SessionStart") interruptChecks(call.root);
   switch (event) {
     case "UserPromptSubmit": {
+      const brief = await owedBrief(call, state);
       const heard = heardText(call, state, words);
-      return addContext(event, joinTexts(heard, await brokenText(call, state)));
+      return addContext(event, joinTexts(brief, heard, await brokenText(call, state)));
     }
     case "beforeSubmitPrompt":
       // Cursor takes no context here, but the owner still sees what was not written down.
@@ -398,7 +465,7 @@ export async function answerSessionHook(call: HookCall): Promise<HookAnswer | nu
       state?.raise(COMPACTED);
       return null;
     case "BeforeAgent": {
-      const brief = await briefAfterCompaction(call, state);
+      const brief = (await briefAfterCompaction(call, state)) || (await owedBrief(call, state));
       const heard = heardText(call, state, words);
       return addContext(event, joinTexts(brief, heard, await brokenText(call, state)));
     }
@@ -487,14 +554,18 @@ export async function answerToolHook(
   if (editedFiles.length > 0) there?.addTouchedFiles(editedFiles);
   // Without state the same notes would come back after every edit.
   if (!state || call.terminal === "cursor") return null;
+  const ownBegun = listOwnBegun(call, state, command);
+  state.raise(HEARD_OF);
   if (call.terminal === "antigravity") {
-    if (editedFiles.length > 0) state.addEditedFiles(editedFiles);
+    const files = [...editedFiles, ...ownBegun];
+    if (files.length > 0) state.addEditedFiles(files);
     return null;
   }
-  const brief = await briefAfterCompaction(call, state);
+  const brief = (await briefAfterCompaction(call, state)) || (await owedBrief(call, state));
   const dropped = passedNodeId ? droppedNotes(call, passedNodeId) : "";
   const notes = notesText(call, state, editedFiles);
+  const begun = await begunText(call, state, ownBegun);
   const map = COMMITS_RE.test(command) ? await mapText(call, state) : "";
-  const text = joinTexts(planText(call, state), brief, notes, dropped, map);
+  const text = joinTexts(planText(call, state), brief, notes, dropped, begun, map);
   return addContext(eventOf(call.payload), text);
 }

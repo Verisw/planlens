@@ -88,14 +88,18 @@ describe("planlens v1.0 full development lifecycle", () => {
     const regDir = makeTempDir("planlens-v10-reg-");
     process.env.PLANLENS_REGISTRY_PATH = path.join(regDir, "registry.json");
 
-    // Slow-enough mock runner to observe `running` promotion cleanly, then succeed
+    // Goes on until somebody has seen it at work, however long the computer takes, then succeeds.
     const mockRunner = path.join(regDir, "mock-runner.mjs");
+    const seen = path.join(regDir, "seen");
     writeFileSync(
       mockRunner,
       `#!/usr/bin/env node
-setTimeout(() => {
+import { existsSync } from "node:fs";
+const timer = setInterval(() => {
+  if (!existsSync(${JSON.stringify(seen)})) return;
+  clearInterval(timer);
   console.log("RUNNER_DONE:" + (process.argv[3] || "").slice(0, 32));
-}, 250);
+}, 50);
 `,
     );
     chmodSync(mockRunner, 0o755);
@@ -154,6 +158,7 @@ setTimeout(() => {
       expect(newNode?.humanState).toBe("in_progress");
       expect(newNode?.activeExecution?.runnerId).toBe("mock-ai");
       expect(newNode?.timeline?.some((ev) => ev.kind === "dispatch")).toBe(true);
+      writeFileSync(seen, "");
 
       // 2. POST /api/nodes/dispatch works directly and via fleet proxy
       const dispatchRes = await fetch(`${server.url}/api/nodes/dispatch`, {
@@ -267,6 +272,7 @@ setTimeout(() => {
         .filter(Boolean);
       expect(committedFiles).toEqual(["src/core.ts"]);
     } finally {
+      writeFileSync(seen, "");
       await server.close();
       await peerServer.close();
     }
