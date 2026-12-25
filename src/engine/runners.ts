@@ -8,6 +8,7 @@ import { isFromRepository } from "./journal.js";
 import { maskKnownSecretsDeep, maskOutputTail } from "./knownSecrets.js";
 import { type MapGap, nameGap } from "./mapGap.js";
 import { quoteMemoryText, safeId } from "./memoryText.js";
+import { ownerEnv } from "./ownerEnv.js";
 import {
   atomicWriteJson,
   type Blueprint,
@@ -1071,6 +1072,10 @@ export function buildNodeDispatchPrompt(params: {
     summary: string;
     expectedFiles: string[];
     verifyCmd?: string;
+    /** See `BlueprintNode`. */
+    missing?: string;
+    /** It has code, so that only a new map can say that it is finished. */
+    isHalfDone?: boolean;
     reworkReasons?: string[];
     assumptions?: Array<{
       id: string;
@@ -1091,8 +1096,23 @@ export function buildNodeDispatchPrompt(params: {
   const { blueprint, node, extraInstruction, contextHash, model, locale = "zh" } = params;
   const isZh = locale === "zh";
   const context = contextSection(params.contextPacket, isZh);
-  const verify = projectCommand(`verify ${node.id}`, params.projectRoot, locale);
+  const { projectRoot } = params;
+  const verify = projectCommand(`verify ${node.id}`, projectRoot, locale);
+  const mapFile = `${projectCommand("map show", projectRoot, locale)} > ${MAP_FILE}`;
+  const mapBack = `${projectCommand("map set", projectRoot, locale)} < ${MAP_FILE}`;
+  const now = node.missing
+    ? isZh
+      ? `\n\n画图那天的情况：${node.missing}`
+      : `\n\nAs it was when the map was drawn: ${node.missing}`
+    : "";
   const steps = [
+    ...(node.isHalfDone
+      ? [
+          isZh
+            ? `先看代码和别的分支，弄清上面说的现在还差不差。原有的检查过了不算做完：让 \`verifyCmd\` 或例子也查得到补上的那截。能用以后更新功能图：运行 \`${mapFile}\`，把 \`${node.id}\` 的 existing 改成 true、去掉 missing，再运行 \`${mapBack}\`。`
+            : `Look at the code and the other branches first: does what is said above still hold? That the check it has passes does not finish it: have \`verifyCmd\` or an example cover what you add as well. Once it can be used, bring the map up to date: run \`${mapFile}\`, write existing: true for \`${node.id}\` and leave out missing, then run \`${mapBack}\`.`,
+        ]
+      : []),
     ...(node.reworkReasons?.length ? [exampleFirst(params.projectRoot, locale)] : []),
     isZh
       ? `**原地更新蓝图节点 \`id: "${node.id}"\`**（不要重复新增第二个节点，也不要删除已验收的老节点）：补齐真实 \`expectedFiles\` 和 \`verifyCmd\`，在 \`behaviorDeltas\` 里写清用的人会看到什么变化。`
@@ -1118,7 +1138,7 @@ export function buildNodeDispatchPrompt(params: {
       ...(node.verifyCmd ? [`- **Verify Command:** \`${node.verifyCmd}\``] : []),
       "",
       "## Goal & Acceptance Criteria",
-      node.summary.trim() || node.title,
+      `${node.summary.trim() || node.title}${now}`,
     ];
     if (node.reworkReasons && node.reworkReasons.length > 0) {
       enLines.push("", "## Rework / Blocking Reasons");
@@ -1159,7 +1179,7 @@ export function buildNodeDispatchPrompt(params: {
     ...(node.verifyCmd ? [`- **验证命令：** \`${node.verifyCmd}\``] : []),
     "",
     "## 目标与验收标准",
-    node.summary.trim() || node.title,
+    `${node.summary.trim() || node.title}${now}`,
   ];
 
   if (node.reworkReasons && node.reworkReasons.length > 0) {
@@ -1307,7 +1327,7 @@ export function spawnCliRunner(params: {
         cwd,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, PLANLENS_DISPATCH: requestId },
+        env: { ...ownerEnv(), PLANLENS_DISPATCH: requestId },
       });
 
       if (typeof child.pid === "number") {
@@ -1347,7 +1367,7 @@ export function buildMapPrompt(params: {
   projectRoot: string;
   headSha: string;
   /** Of the plan as it is. */
-  nodes: Array<Pick<BlueprintNode, "id" | "title" | "existing">>;
+  nodes: Array<Pick<BlueprintNode, "id" | "title" | "existing" | "missing">>;
   /** What the map that is there does not show. */
   gap?: MapGap;
   locale?: "zh" | "en";
@@ -1369,7 +1389,16 @@ export function buildMapPrompt(params: {
   const nameOf = ({ id, title }: Pick<BlueprintNode, "id" | "title">) =>
     `“${quoteMemoryText(title, 60)}” (${safeId(id)})`;
   const lost = gone.map(nameOf);
-  const stale = changed.map(nameOf);
+  const stale = changed.filter(({ missing }) => !missing).map(nameOf);
+  const resumed = changed
+    .filter(({ missing }) => missing)
+    .map(
+      (node) =>
+        `${nameOf(node)}${isZh ? "，当时" : ", then "}“${quoteMemoryText(node.missing!, 160)}”`,
+    );
+  const inUse = isZh
+    ? "每一块都弄清负责人现在用不用得上：平常跑起来会不会走到它，开关默认开没开，有没有真正跑成过，是不是在等什么。光有代码、用不上的，不算已有。"
+    : "Find out for every part whether the owner can use it today: does the program get to it when it runs as usual, is it on by default, has it ever worked for real, does it wait for something? Code nobody can use does not count as there.";
   const correct = isZh
     ? [
         `先运行 \`${howTo}\` 看图怎么写，再运行 \`${show}\` 取出现在的图。`,
@@ -1384,9 +1413,13 @@ export function buildMapPrompt(params: {
         ...(stale.length > 0
           ? [`这几块画图之后改了很多：${stale.join("、")}。看看说明和连线还对不对。`]
           : []),
+        ...(resumed.length > 0
+          ? [`这几块画图时没做完，之后有人接着做了：${resumed.join("；")}。看看还差不差。`]
+          : []),
         gap
-          ? "顺便看一眼：原来“还没做”的，是不是已经做好了；这段时间的提交有没有让哪块的摘要或连线过时。"
+          ? "顺便看一眼：别的没做完的，是不是已经用得上了；这段时间的提交有没有让哪块的摘要或连线过时。"
           : "负责人觉得图不对。从代码目录和提交记录重新核一遍：漏了什么，哪里分错了，谁真的在用谁。文档和代码对不上时，以代码为准。",
+        inUse,
         `改 \`${MAP_FILE}\`。对的不要动，编号也不换：检查结果和规矩都挂在编号上。`,
         `用 \`${storeAgain}\` 存回去。它会核对路径和连线，有错会说改哪里；存好后按它的提示补漏、跑检查。不要直接改 \`.planlens/blueprint.json\`。`,
       ]
@@ -1407,21 +1440,29 @@ export function buildMapPrompt(params: {
               `These parts were changed a lot since: ${stale.join(", ")}. See whether their texts and edges still hold.`,
             ]
           : []),
+        ...(resumed.length > 0
+          ? [
+              `These parts were not finished then, and somebody went on with them: ${resumed.join("; ")}. See whether that still holds.`,
+            ]
+          : []),
         gap
-          ? "While you are at it: is anything marked as still to be built finished by now, and did the commits since then make a summary or an edge wrong?"
+          ? "While you are at it: can anything else that was not finished be used by now, and did the commits since then make a summary or an edge wrong?"
           : "The owner thinks that the map is wrong. Go through the folders and the commits again: what is missing, what was put in the wrong place, what really uses what? Where a document and the code disagree, go by the code.",
+        inUse,
         `Change \`${MAP_FILE}\`. Leave alone what is right, and keep the ids: results and rules hang on them.`,
         `Store it with \`${storeAgain}\`. It checks paths and edges and says what to correct. Then do what it tells you: fill the gaps and run the checks. Do not edit \`.planlens/blueprint.json\` yourself.`,
       ];
   const draw = isZh
     ? [
         `先运行 \`${howTo}\`，看图怎么写。`,
-        "看代码目录和提交记录，弄清有哪几块功能、谁真的在用谁。再看 README、现状文档、设计稿和计划，补上来由和还没做的。文档和代码对不上时，以代码为准。",
+        "看代码目录和提交记录，弄清有哪几块功能、谁真的在用谁。再看 README、现状文档、设计稿和计划，补上来由和没做完的。文档和代码对不上时，以代码为准。",
+        inUse,
         `用 \`${store}\` 存进去。它会核对路径和连线，有错会说改哪里；存好后按它的提示补漏、跑检查。不要直接改 \`.planlens/\` 里的文件。`,
       ]
     : [
         `Run \`${howTo}\` first to see how a map is written.`,
-        "Look at the folders and the commits to find out which features there are and what really uses what. Then read the README, the documents about the current state, designs and plans for where they come from and what is still to be built. Where a document and the code disagree, go by the code.",
+        "Look at the folders and the commits to find out which features there are and what really uses what. Then read the README, the documents about the current state, designs and plans for where they come from and what is not finished. Where a document and the code disagree, go by the code.",
+        inUse,
         `Store it with \`${store}\`. It checks paths and edges and says what to correct. Then do what it tells you: fill the gaps and run the checks. Do not edit the files in \`.planlens/\` yourself.`,
       ];
   const steps = [
@@ -1451,8 +1492,8 @@ export function buildMapPrompt(params: {
     "",
     isZh ? "## 目标" : "## Goal",
     isZh
-      ? "负责人想从图上一眼看清：已经做好了哪些功能，谁建在谁上面，还有什么没做完。"
-      : "The owner wants to see on the map at a glance which features are built, what builds on what, and what is still to be done.",
+      ? "负责人想从图上一眼看清：哪些功能现在就能用，谁建在谁上面，哪些没做完、卡在哪。"
+      : "The owner wants to see on the map at a glance which features can be used today, what builds on what, and what is not finished and why.",
     "",
     isZh ? "## 怎么做" : "## What to Do",
     ...numbered(steps),

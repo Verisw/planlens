@@ -326,12 +326,12 @@ export function describeItem(
 export interface CardGroups {
   /** Milestones in work, and finished ones that fail or failed last. */
   open: ReconciledNode[];
-  /** Nobody has begun them, and nothing about them waits for the owner. */
+  /** Nobody can use them yet, and nobody works on them. What was begun once comes first. */
   waiting: ReconciledNode[];
   /** What no milestone covers: an area, or without one the whole project. */
   others: Array<{ checks: CheckLine; area?: AreaCard }>;
   done: ReconciledNode[];
-  /** What the project had before the plan. */
+  /** What was in use before the plan. */
   existing: ReconciledNode[];
   isEmpty: boolean;
 }
@@ -347,6 +347,8 @@ export function groupCards(nodes: ReconciledNode[], cards: CardsView): CardGroup
   const isDone = (node: ReconciledNode) =>
     isFinished(node.humanState) && troubleIn(checksOf(node)) === 0;
   const isOld = ({ humanState }: ReconciledNode) => humanState === "existing";
+  const isHalfDone = (node: ReconciledNode) =>
+    node.humanState === "unfinished" && troubleIn(checksOf(node)) === 0;
   const isWaiting = (node: ReconciledNode) =>
     node.humanState === "waiting" && checksOf(node).level === "not-started";
   const { project, areas } = cards;
@@ -357,10 +359,10 @@ export function groupCards(nodes: ReconciledNode[], cards: CardsView): CardGroup
   ];
   return {
     open: failingFirst(
-      nodes.filter((node) => !isDone(node) && !isWaiting(node)),
+      nodes.filter((node) => !isDone(node) && !isWaiting(node) && !isHalfDone(node)),
       checksOf,
     ),
-    waiting: nodes.filter(isWaiting),
+    waiting: [...nodes.filter(isHalfDone), ...nodes.filter(isWaiting)],
     others: failingFirst(others, ({ checks }) => checks),
     done: nodes.filter((node) => isDone(node) && !isOld(node)),
     existing: nodes.filter((node) => isDone(node) && isOld(node)),

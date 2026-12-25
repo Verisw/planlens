@@ -58,6 +58,8 @@ export interface ResumeBrief {
   /** Examples where the owner has to choose a wording; absent when there are none. */
   choices?: BrokenItem[];
   openNodes: ResumeNode[];
+  /** Some of them are as they were when the map was drawn: nobody has compared that with the code. */
+  hasOldNews?: true;
   /** What the map of the project does not show; absent when it shows everything. */
   mapGap?: NamedGap;
   /** When the map was last compared with all of the code. */
@@ -97,6 +99,7 @@ const STATE_LABELS: Record<Locale, Record<HumanNodeState | "failing" | "unknown"
     needs_decision: "等负责人拍板",
     ready_for_review: "等负责人看",
     waiting: "未开始",
+    unfinished: "做了一半",
     blocked_upstream: "被上游卡住",
     checked: "做完了，检查通过",
     human_accepted: "已验收",
@@ -110,6 +113,7 @@ const STATE_LABELS: Record<Locale, Record<HumanNodeState | "failing" | "unknown"
     needs_decision: "waiting for a human decision",
     ready_for_review: "waiting for the owner to look",
     waiting: "not started",
+    unfinished: "half finished",
     blocked_upstream: "blocked by an upstream milestone",
     checked: "done, its checks pass",
     human_accepted: "accepted",
@@ -314,12 +318,10 @@ export async function buildResumeBrief(
         : pickNextStep(snapshot.nodes, broken, drawn, locale);
     for (const node of snapshot.nodes) {
       if (!isFinished(node)) {
+        const isAsDrawn = node.humanState === "waiting" || node.humanState === "unfinished";
+        if (isAsDrawn && drawn.has(node.id)) brief.hasOldNews = true;
         const reason = [
-          drawn.has(node.id) &&
-            node.humanState === "waiting" &&
-            (zh
-              ? "画图那天还没做，动手前先看代码和别的分支"
-              : "not built when the map was drawn; look at the code and the other branches first"),
+          node.missing?.replace(/[。.]$/, ""),
           describeRework(node, locale)[0],
           node.broughtVerdict && describeBrought(node.broughtVerdict, zh, true),
           describeOpen(node, locale, true),
@@ -504,7 +506,11 @@ const brokenSections = (broken: BrokenItem[], max: number, locale: Locale): Sect
     };
   });
 
-function openSection(nodes: ResumeNode[], max: number, locale: Locale): Section {
+function openSection(
+  { openNodes: nodes, hasOldNews }: Pick<ResumeBrief, "openNodes" | "hasOldNews">,
+  max: number,
+  locale: Locale,
+): Section {
   const zh = locale === "zh";
   const q = quoteMemoryText;
   const open = section(
@@ -514,12 +520,16 @@ function openSection(nodes: ResumeNode[], max: number, locale: Locale): Section 
     (node) =>
       `- ${q(node.title)} (${safeId(node.id)}): ${STATE_LABELS[locale][node.state]}${node.reason ? ` - ${q(node.reason, 200)}` : ""}`,
   );
-  if (!nodes.some(({ state }) => state === "needs_rework")) return open;
+  const old = zh
+    ? "做了一半和未开始的，写的是画图那天的情况，动手前先看代码和别的分支。"
+    : "What is half finished or not started is described as it was when the map was drawn: look at the code and the other branches first.";
   // Where nothing is left to change, nothing else would show that the owner can look again.
-  const note = zh
+  const again = zh
     ? "需要返工的，如果代码本来就符合要求，就存一条能看出来的例子跑通它：`example add --node <编号>`。不然没人知道可以复看了。已有的例子写的是旧要求，就改那一条，不要另存。"
     : "Where the code already does what was asked, store an example that shows it and passes: `example add --node <id>`. Otherwise nobody hears that it is ready for another look. Change an example that shows the old requirement instead of adding a second one.";
-  return { ...open, note };
+  const isSentBack = nodes.some(({ state }) => state === "needs_rework");
+  const notes = [...(hasOldNews ? [old] : []), ...(isSentBack ? [again] : [])];
+  return notes.length > 0 ? { ...open, note: notes.join("\n") } : open;
 }
 
 function describeAgo(iso: string, zh: boolean): string {
@@ -569,11 +579,17 @@ function mapSection({ files, gone, changed }: NamedGap, max: number, locale: Loc
         ? `- ${q(title, 60)} (${safeId(id)}) 的代码已经不在原来的地方`
         : `- The code of ${q(title, 60)} (${safeId(id)}) is no longer where it was`,
     ),
-    ...changed.map(({ id, title }) =>
-      zh
-        ? `- ${q(title, 60)} (${safeId(id)}) 改了很多，说明和连线可能不对了`
-        : `- ${q(title, 60)} (${safeId(id)}) was changed a lot, so what the map says about it may be wrong`,
-    ),
+    ...changed.map(({ id, title, missing }) => {
+      const name = `${q(title, 60)} (${safeId(id)})`;
+      if (missing) {
+        return zh
+          ? `- ${name} 画图时没做完：“${q(missing, 160)}”，之后有人接着做了，看看还差不差`
+          : `- ${name} was not finished when the map was drawn: "${q(missing, 160)}". Somebody went on with it since, so see whether that still holds`;
+      }
+      return zh
+        ? `- ${name} 改了很多，说明和连线可能不对了`
+        : `- ${name} was changed a lot, so what the map says about it may be wrong`;
+    }),
   ];
   return {
     ...section(
@@ -583,8 +599,8 @@ function mapSection({ files, gone, changed }: NamedGap, max: number, locale: Loc
       (line) => line,
     ),
     note: zh
-      ? "上面单列文件名的，是图上还没有的新代码。负责人和以后的 AI 都靠这张图了解项目，手上的事做完后改对，不用请示：`map show > .planlens/map.json` 取出现在的图；新文件写进它属于的那块，是新功能就加一块、连好线；写着没做、其实做好了的也改过来；再 `map set < .planlens/map.json` 存回去。工具脚本不用加，存过一次就不再提。"
-      : "The files named above are new code that is on no part of the map. The owner and the agents after you learn from this map what the project is, so correct it when your task is done, without asking: `map show > .planlens/map.json` gets it; put each file into the part it belongs to, or add a part with its edges for a new feature; correct what it calls still to be built and is built by now; then store it with `map set < .planlens/map.json`. Helper scripts can stay out; after that they are not mentioned again.",
+      ? "上面单列文件名的，是图上还没有的新代码。负责人和以后的 AI 都靠这张图了解项目，手上的事做完后改对，不用请示：`map show > .planlens/map.json` 取出现在的图；新文件写进它属于的那块，是新功能就加一块、连好线；写着没做完、现在已经用得上的，把 existing 改成 true、去掉 missing；再 `map set < .planlens/map.json` 存回去。工具脚本不用加，存过一次就不再提。"
+      : "The files named above are new code that is on no part of the map. The owner and the agents after you learn from this map what the project is, so correct it when your task is done, without asking: `map show > .planlens/map.json` gets it; put each file into the part it belongs to, or add a part with its edges for a new feature; write existing: true and leave out missing for what can be used by now; then store it with `map set < .planlens/map.json`. Helper scripts can stay out; after that they are not mentioned again.",
   };
 }
 
@@ -602,7 +618,7 @@ function briefSections(brief: ResumeBrief, locale: Locale) {
       3,
       (item) => `- ${describeBroken(item, locale)}`,
     ),
-    openNodes: openSection(brief.openNodes, 8, locale),
+    openNodes: openSection(brief, 8, locale),
     other: otherSection(brief.otherWork ?? [], 5, locale),
     map: brief.mapGap ? [mapSection(brief.mapGap, 8, locale)] : [],
     pending: section(

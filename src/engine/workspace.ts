@@ -23,7 +23,7 @@ import { scanChangedFiles } from "./honestyScanner.js";
 import { isFromRepository, ownRecords, readJournal } from "./journal.js";
 import { hasRunHere, mayRunUnattended } from "./knownCommands.js";
 import { maskKnownSecrets } from "./knownSecrets.js";
-import { listSinceMap } from "./mapGap.js";
+import { findOpenCode, listSinceMap } from "./mapGap.js";
 import { parseMarkdownPlan } from "./markdownFallback.js";
 import { findElsewhere } from "./milestoneBranches.js";
 import { type Brought, checkOwnerRecords, NOTHING_BROUGHT, splitReview } from "./ownerVerdicts.js";
@@ -275,22 +275,29 @@ async function readExamples(
 }
 
 /**
- * Whether what the plan calls existing was there when it began. Anybody can write that into the
- * plan, and new work would never be looked at.
+ * What was there when the map was drawn, by id: parts in use, and open ones with code of their own.
+ * Anybody can write into the plan that something exists, and new work would never be looked at.
  */
-async function findExisting(
+async function findParts(
   cwd: string,
   { nodes, mappedRef }: Blueprint,
   { isGitRepo, baseRef }: Pick<GitSnapshot, "isGitRepo" | "baseRef">,
-): Promise<ReadonlySet<string>> {
+): Promise<{ existing: ReadonlySet<string>; begun: ReadonlySet<string> }> {
   const claimed = nodes.filter(({ existing }) => existing);
-  if (claimed.length === 0) return new Set();
-  // Without git nobody can tell.
+  const open = nodes.filter(({ existing }) => existing === false);
+  if (claimed.length + open.length === 0) return { existing: new Set(), begun: new Set() };
+  // Without git, or without that commit, nobody can tell.
   const drawnFrom = mappedRef ?? baseRef;
   const files = isGitRepo ? await listFilesAt(cwd, drawnFrom).catch(() => undefined) : undefined;
   const isThere = ({ expectedFiles }: BlueprintNode) =>
     !files || [...files].some(matcherOf(expectedFiles));
-  return new Set(claimed.filter(isThere).map(({ id }) => id));
+  const hasCode = findOpenCode(nodes, files ?? (await listFiles(cwd)));
+  const isBelieved = ({ missing, expectedFiles }: BlueprintNode) =>
+    !isGitRepo && missing !== undefined && expectedFiles.length > 0;
+  return {
+    existing: new Set(claimed.filter(isThere).map(({ id }) => id)),
+    begun: new Set(open.filter((it) => hasCode(it) || isBelieved(it)).map(({ id }) => id)),
+  };
 }
 
 /** A project as it stands, with what follows from all of it together. */
@@ -321,7 +328,7 @@ export async function loadWorkspaceSnapshot(
   const { review, brought } = readReviewFile(cwd);
   const records = checkOwnerRecords(cwd, { blueprint, review, runs: evidence.runs }, events);
   const git = await inspectGit(cwd, blueprint.baseRef ?? (await getBranchMergeBase(cwd)));
-  const existing = await findExisting(cwd, blueprint, git);
+  const { existing, begun } = await findParts(cwd, blueprint, git);
   // The plan can have begun long before the map was drawn.
   const { mappedRef } = blueprint;
   const isDrawnLater = existing.size > 0 && mappedRef !== undefined && mappedRef !== git.baseRef;
@@ -366,6 +373,7 @@ export async function loadWorkspaceSnapshot(
     ...records,
     brought: brought.nodeSignoffs,
     wasThere: ({ id }) => existing.has(id),
+    hadCode: ({ id }) => begun.has(id),
     ...(sinceMap ? { sinceMap: new Set(sinceMap) } : {}),
     isKept: ({ id, expectedFiles }) => isKept(guardKeyOf(id), expectedFiles),
     elsewhere,

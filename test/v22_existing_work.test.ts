@@ -61,7 +61,7 @@ describe("a map of what an older project already does", () => {
     openOldProject();
     const { stdout, status } = draw();
     expect(status, stdout).toBe(0);
-    expect(stdout).toContain("做好的 2 块，还没做的 1 块，依赖 2 条");
+    expect(stdout).toContain("已有 2 块，没做完的 1 块，依赖 2 条");
 
     const snapshot = await look();
     expect(await states()).toEqual({ login: "existing", orders: "existing", refund: "waiting" });
@@ -206,9 +206,16 @@ describe("what a map may say", () => {
     expect((await look()).nodes[1]!.title).toBe("整单退款");
     // Once somebody builds it, it is a milestone like any other.
     project.write("src/refund/index.ts", "export const refund = 1;\n");
-    const { stdout } = draw(withNodes(LOGIN, { ...REFUND, title: "又一个名字" }));
-    expect(stdout).toContain("这些没有动，因为计划里已经有了：refund");
-    expect((await look()).nodes.at(-1)!.title).toBe("整单退款");
+    const summary = "整单退，也能退一部分。";
+    draw(withNodes(LOGIN, { ...REFUND, title: "又一个名字", summary, verifyCmd: "node -e 0" }));
+    // Its examples go by the title. The rest can be corrected.
+    const refund = {
+      title: "整单退款",
+      summary,
+      verifyCmd: "node -e 0",
+      humanState: "in_progress",
+    };
+    expect((await look()).nodes.at(-1)).toMatchObject(refund);
   });
 
   it("explains how to write one", () => {

@@ -13,7 +13,7 @@ import {
   listRerun,
 } from "../ui/src/home.js";
 import { MESSAGES } from "../ui/src/i18n.js";
-import type { StatusLine } from "../ui/src/statusLines.js";
+import { describeNode, type StatusLine } from "../ui/src/statusLines.js";
 import type {
   AreaCard,
   AssumptionState,
@@ -370,8 +370,10 @@ describe("work that waits for the owner's look", () => {
 
 describe("the cards", () => {
   it("come in groups, the failing ones first, and no fold hides a failure", () => {
+    const missing = "nobody calls it yet";
     const nodes = [
       node("later", { humanState: "waiting", checks: checks("not-started") }),
+      node("half", { humanState: "unfinished", missing, checks: checks("self") }),
       accepted("fine", checks("examples", { passed: 1, total: 1 })),
       accepted("broken", checks("failed")),
       node("fixing", { checks: checks("failed") }),
@@ -391,7 +393,17 @@ describe("the cards", () => {
     // One that failed last may have been repaired since, but nobody knows.
     const open = ["broken", "fixing", "old and broken", "touched"];
     expect(groups.open.map(({ id }) => id)).toEqual(open);
-    expect(groups.waiting.map(({ id }) => id)).toEqual(["later"]);
+    // Its test passes, but it is neither done nor in work. The card says what is missing.
+    expect(groups.waiting.map(({ id }) => id)).toEqual(["half", "later"]);
+    const linesOf = (it: ReconciledNode) => {
+      const { checks: first, owner } = describeNode(zh, it, "zh");
+      return [first.text, owner?.text];
+    };
+    expect(linesOf(groups.waiting[0]!)).toEqual(["做了一半", missing]);
+    const failing = { ...groups.waiting[0]!, checks: checks("failed") };
+    expect(linesOf(failing)[1]).toBe(`做了一半：${missing}`);
+    const empty = { milestones: {}, areas: [], project: none };
+    expect(groupCards([nodes[0]!, failing], empty).open).toEqual([failing]);
     expect(groups.existing.map(({ id }) => id)).toEqual(["old"]);
     expect(groups.others.map(({ area }) => area?.id ?? "all")).toEqual(["src", "all", "pkg"]);
     // Whether the owner has looked at it or its checks tell, it is done.

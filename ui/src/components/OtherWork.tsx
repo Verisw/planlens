@@ -125,16 +125,20 @@ export const MapGapNote: React.FC<{ gap: MapGap; nodes: ReconciledNode[]; locale
   locale,
 }) => {
   const t = MESSAGES[locale];
-  const titles = (ids: string[]) =>
+  const titles = (parts: ReconciledNode[]) =>
     nameSome(
       t,
-      nodes.filter(({ id }) => ids.includes(id)).map(({ title }) => title),
+      parts.map(({ title }) => title),
     );
+  const lost = nodes.filter(({ id }) => gone.includes(id));
+  const open = nodes.filter(({ id, missing }) => changed.includes(id) && missing);
+  const grown = nodes.filter(({ id, missing }) => changed.includes(id) && !missing);
   return (
     <div className="caption-5 min-w-0 space-y-0.5 break-words text-[var(--pl-text-secondary)]">
       {files.length > 0 && <p>{fill(t.gapFiles, { names: nameSome(t, files) })}</p>}
-      {gone.length > 0 && <p>{fill(t.gapGone, { names: titles(gone) })}</p>}
-      {changed.length > 0 && <p>{fill(t.gapChanged, { names: titles(changed) })}</p>}
+      {lost.length > 0 && <p>{fill(t.gapGone, { names: titles(lost) })}</p>}
+      {open.length > 0 && <p>{fill(t.gapWentOn, { names: titles(open) })}</p>}
+      {grown.length > 0 && <p>{fill(t.gapChanged, { names: titles(grown) })}</p>}
     </div>
   );
 };

@@ -3,6 +3,7 @@ import { askGit } from "./codeHash.js";
 import { findInHistory } from "./commitHistory.js";
 import { matcherOf } from "./glob.js";
 import { isTestFile } from "./honestyScanner.js";
+import { isNewlyUsed, isText } from "./mapUse.js";
 import type { Blueprint, BlueprintNode } from "./schema.js";
 
 const SOURCE_RE =
@@ -20,11 +21,14 @@ export interface MapGap {
   files: string[];
   /** Parts that have no code any more, by id. */
   gone: string[];
-  /** Parts so much of which was changed that their texts and edges may be wrong, by id. */
+  /**
+   * Parts about which the map may be wrong by now, by id: much of their code was changed, or they
+   * were half finished and somebody went on with them.
+   */
   changed: string[];
 }
 
-type Named = Pick<BlueprintNode, "id" | "title">;
+type Named = Pick<BlueprintNode, "id" | "title" | "missing">;
 
 /** The same for a text, with the names of the parts. */
 export interface NamedGap {
@@ -35,8 +39,21 @@ export interface NamedGap {
 
 export function nameGap({ files, gone, changed }: MapGap, nodes: Named[]): NamedGap {
   const named = (ids: string[]) =>
-    nodes.filter(({ id }) => ids.includes(id)).map(({ id, title }) => ({ id, title }));
+    nodes
+      .filter(({ id }) => ids.includes(id))
+      .map(({ id, title, missing }) => ({ id, title, ...(missing ? { missing } : {}) }));
   return { files, gone: named(gone), changed: named(changed) };
+}
+
+/** Whether a part has code of its own, although nobody can use it yet. */
+export type OpenCode = (node: Pick<BlueprintNode, "existing" | "expectedFiles">) => boolean;
+
+/** `files`: those of a commit. What also belongs to a part in use is no sign that somebody began. */
+export function findOpenCode(nodes: BlueprintNode[], files: Iterable<string>): OpenCode {
+  const inUse = nodes.filter(({ existing }) => existing);
+  const isInUse = matcherOf(inUse.flatMap(({ expectedFiles }) => expectedFiles));
+  const own = [...files].filter((file) => !isTestFile(file) && !isText(file) && !isInUse(file));
+  return ({ existing, expectedFiles }) => existing === false && own.some(matcherOf(expectedFiles));
 }
 
 interface FileChange {
@@ -84,6 +101,29 @@ async function isDrawnElsewhere(root: string, mappedRef: string, head: string): 
   return stdout.trim() !== "";
 }
 
+/** Only the latest answer, like `compared`. */
+let connected: { key: string; ids: ReadonlySet<string> } | undefined;
+
+/** Half finished parts that code outside of them has begun to use, by id. */
+async function listConnected(
+  root: string,
+  open: BlueprintNode[],
+  { from, to, changes }: { from: string; to: string; changes: FileChange[] },
+): Promise<ReadonlySet<string>> {
+  if (open.length === 0) return new Set();
+  const parts = open.flatMap(({ id, expectedFiles }) => [id, ...expectedFiles]);
+  const key = [root, from, to, ...parts].join("\n");
+  if (connected?.key === key) return connected.ids;
+  const code = [...(await listFilesAt(root, to))].filter(isFeatureCode);
+  const changed = changes.map(({ file }) => file);
+  const answers = await Promise.all(
+    open.map((part) => isNewlyUsed(root, part, { from, to, changed, code })),
+  );
+  const ids = new Set(open.filter((_, i) => answers[i]).map(({ id }) => id));
+  connected = { key, ids };
+  return ids;
+}
+
 type Mapped = Pick<Blueprint, "mappedRef" | "nodes">;
 
 /**
@@ -108,18 +148,25 @@ export async function findMapGap(
     return files.length > 0 ? { files, gone: [], changed: [] } : undefined;
   }
 
+  const inUse = nodes.filter(({ existing }) => existing);
+  const isInUse = matcherOf(inUse.flatMap(({ expectedFiles }) => expectedFiles));
   const parts = nodes
-    .filter(({ existing }) => existing)
-    .map(({ id, expectedFiles }) => {
-      const covers = matcherOf(expectedFiles);
-      return { id, covers, own: changes.filter(({ file }) => covers(file)) };
+    .filter(({ existing, missing }) => existing || (existing === false && missing))
+    .map((node) => {
+      const covers = matcherOf(node.expectedFiles);
+      const isOwn = (file: string) => covers(file) && (node.existing || !isInUse(file));
+      return { ...node, covers, own: changes.filter(({ file }) => isOwn(file)) };
     });
   const hasLost = parts.filter(({ own }) => own.some(({ status }) => status === "D"));
   const left = hasLost.length > 0 ? [...(await listFilesAt(root, head))] : [];
   const gone = hasLost.filter(({ covers }) => !left.some(covers)).map(({ id }) => id);
+  const open = parts.filter(({ existing }) => !existing);
+  const wentOn = await listConnected(root, open, { from: mappedRef, to: head, changes });
   const changed = parts
-    .filter(({ id, own }) => {
-      return !gone.includes(id) && own.reduce((sum, { lines }) => sum + lines, 0) >= MANY_LINES;
+    .filter(({ id, existing, own }) => {
+      if (gone.includes(id)) return false;
+      if (!existing) return own.length > 0 || wentOn.has(id);
+      return own.reduce((sum, { lines }) => sum + lines, 0) >= MANY_LINES;
     })
     .map(({ id }) => id);
   return files.length + gone.length + changed.length > 0 ? { files, gone, changed } : undefined;

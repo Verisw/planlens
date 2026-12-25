@@ -19,14 +19,6 @@ export interface CliOptions {
   env?: Record<string, string>;
 }
 
-/** Host variables that would make a test depend on the session running it. */
-const CLEAN_ENV = {
-  PLANLENS_DISPATCH: "",
-  ORCA_TERMINAL_HANDLE: "",
-  CLAUDE_PROJECT_DIR: "",
-  GEMINI_PROJECT_DIR: "",
-};
-
 /** A committed git repository with a PlanLens blueprint. Folder names are real paths. */
 export function createProject(nodes: object[] = []): TestProject {
   const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "planlens-project-")));
@@ -69,7 +61,6 @@ export function createProject(nodes: object[] = []): TestProject {
           input: typeof input === "string" ? input : JSON.stringify(input),
           env: {
             ...process.env,
-            ...CLEAN_ENV,
             PLANLENS_REGISTRY_PATH: path.join(dir, ".registry.json"),
             ...options.env,
           },

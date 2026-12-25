@@ -51,7 +51,7 @@ function cli(args: string[], options: { input?: string; env?: Record<string, str
     cwd: dir,
     encoding: "utf8",
     input: options.input ?? "",
-    env: { ...process.env, PLANLENS_DISPATCH: "", ...options.env },
+    env: { ...process.env, ...options.env },
   });
 }
 

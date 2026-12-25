@@ -3247,6 +3247,8 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
             summary: targetNode.summary,
             expectedFiles: targetNode.expectedFiles,
             ...(targetNode.verifyCmd ? { verifyCmd: targetNode.verifyCmd } : {}),
+            ...(targetNode.missing ? { missing: targetNode.missing } : {}),
+            ...(targetNode.isHalfDone ? { isHalfDone: true } : {}),
             ...(targetNode.reworkReasons.length > 0
               ? { reworkReasons: describeRework(targetNode, reqLocale) }
               : {}),

@@ -31,8 +31,15 @@ export default defineConfig({
     testTimeout: 60_000,
     // The same goes for what they prepare.
     hookTimeout: 60_000,
-    // Keep tests hermetic: never call the developer's real Orca CLI. Tests that
-    // need Orca point this at their own stand-in executable.
-    env: { ORCA_CLI_COMMAND: path.resolve(pkgRoot, "test", "no-orca-in-tests") },
+    env: {
+      // Keep tests hermetic: never call the developer's real Orca CLI. Tests that
+      // need Orca point this at their own stand-in executable.
+      ORCA_CLI_COMMAND: path.resolve(pkgRoot, "test", "no-orca-in-tests"),
+      // Nor does it matter in which AI session somebody runs them.
+      CLAUDE_PROJECT_DIR: "",
+      GEMINI_PROJECT_DIR: "",
+      ORCA_TERMINAL_HANDLE: "",
+      PLANLENS_DISPATCH: "",
+    },
   },
 });

@@ -104,7 +104,6 @@ function start(...args: string[]) {
     cwd: project.dir,
     env: {
       ...process.env,
-      PLANLENS_DISPATCH: "",
       PLANLENS_REGISTRY_PATH: path.join(project.dir, ".registry.json"),
     },
     stdio: "ignore",

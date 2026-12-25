@@ -5,8 +5,10 @@ import { readPipedJson } from "./exampleCommands.js";
 import { getHeadSha } from "./gitInspector.js";
 import { matcherOf } from "./glob.js";
 import { hasRunHere } from "./knownCommands.js";
-import { findMapGap, isFeatureCode } from "./mapGap.js";
+import { findMapGap, findOpenCode, isFeatureCode, type OpenCode } from "./mapGap.js";
+import { listUnused } from "./mapUse.js";
 import { quoteMemoryText, safeId } from "./memoryText.js";
+import type { ReconciledNode } from "./reconciler.js";
 import type { CommandResult } from "./ruleCommands.js";
 import {
   type Blueprint,
@@ -15,12 +17,7 @@ import {
   validateBlueprint,
 } from "./schema.js";
 import { projectCommand } from "./selfCommand.js";
-import {
-  loadBlueprintFromDisk,
-  loadReviewFromDisk,
-  loadWorkspaceSnapshot,
-  updateBlueprintFile,
-} from "./workspace.js";
+import { loadReviewFromDisk, loadWorkspaceSnapshot, updateBlueprintFile } from "./workspace.js";
 
 /**
  * `planlens map`: what a project already consists of and what builds on what. An agent reads the
@@ -55,19 +52,27 @@ planlens map set <<'JSON'
     { "id": "orders", "title": "订单查询", "summary": "按日期和门店查订单，能导出表格。", "existing": true,
       "expectedFiles": ["src/orders/**"], "verifyCmd": "npm test -- orders",
       "origin": { "kind": "goal", "reason": "店长每天要对账", "sourceRef": "docs/orders-design.md" } },
-    { "id": "refund", "title": "退款", "summary": "选中订单就能退，还没做。", "existing": false,
+    { "id": "refund", "title": "退款", "summary": "选中订单就能退。", "existing": false,
+      "missing": "接口写好了，还没接到订单页；在等财务给退款账号",
       "expectedFiles": ["src/refund/**"] } ],
   "edges": [{ "from": "orders", "to": "refund", "label": "退款要先找到订单" }] }
 JSON
 
-- 先看代码和提交记录，再看文档。计划文档里的勾不算数：代码已经在了，没打勾也是做好了。
-- existing：代码已经在当前提交里就写 true；文档里写了、代码里没有的写 false。做了一半的，拆成做好的和没做的两块。
+- 先看代码和提交记录，再看文档。计划里的勾、文档开头的“状态”常常没人更新，不算数。
+- existing：负责人现在就用得上才写 true：代码已经提交，平常跑起来会走到它，开关默认开着，也真的跑成过。
+  光有代码不算：只有测试在用的、默认关着的、从没真正跑成过的、在等机器等别人等上一步的，都写 false。
+  不影响使用的小遗留不算没做完。
+- missing：写 false 的，用一句大白话说还差什么、在等什么，会原样给负责人看。
+  已经写了一部分的，expectedFiles 里要写明代码在哪，不然会显示成“未开始”；一行代码都没有的可以不写。
+- 一块里有能用的也有卡住的，就拆成两块，不然能用的那半会盖住没做完的。
+  文档里“待…后、未验证、默认关、搁置、留到二期”这类话，逐条对到图上。
 - 一块是负责人叫得出名字的一项能力，不是一个文件夹。按项目大小分成 5 到 15 块，标题十个字以内，摘要一句大白话。
 - expectedFiles：真实路径，可以用通配符。合起来要盖住主要的代码，同一个文件尽量只归一块。还没做的可以不写。
 - edges：从被依赖的指向依赖它的，照代码里真正的调用写，不要连成一条线。
 - verifyCmd：只写现成的测试命令，两分钟内能跑完，不联网，不改文件，写之前自己先跑通。没有就不写。
 - 要改就整张再存一次，新的换掉旧的：先 planlens map show > .planlens/map.json 取出现在的图，改好再 planlens map set < .planlens/map.json。
-  编号不要换，检查结果和规矩都挂在编号上。已经开工的里程碑，还有负责人看过的，不会动。`,
+  编号不要换，检查结果和规矩都挂在编号上。已经开工的里程碑，还有负责人看过的，不会动。
+  没做完的现在用得上了，就把 existing 改成 true、去掉 missing；算不算做完，由它的检查说了算。`,
   en: `Draws what the project already does as a map: which parts there are, and what builds on what. From then on
 the owner sees on the page which part was changed and which one broke.
 
@@ -78,19 +83,27 @@ planlens map set <<'JSON'
     { "id": "orders", "title": "Find orders", "summary": "Finds orders by date and shop, and exports them.", "existing": true,
       "expectedFiles": ["src/orders/**"], "verifyCmd": "npm test -- orders",
       "origin": { "kind": "goal", "reason": "Managers balance the till every day", "sourceRef": "docs/orders-design.md" } },
-    { "id": "refund", "title": "Refunds", "summary": "Refunds an order you picked. Not built yet.", "existing": false,
+    { "id": "refund", "title": "Refunds", "summary": "Refunds an order you picked.", "existing": false,
+      "missing": "The service is written, but no page calls it yet; waiting for the refund account",
       "expectedFiles": ["src/refund/**"] } ],
   "edges": [{ "from": "orders", "to": "refund", "label": "a refund needs the order" }] }
 JSON
 
-- Look at the code and the commits first, then at the documents. Ticks in a plan prove nothing: what is in the code is built, ticked or not.
-- existing: true when the code is in the current commit; false for what only the documents speak of. Split what is half done into a built part and an open one.
+- Look at the code and the commits first, then at the documents. Ticks in a plan and the "status" at the top of a document are often out of date and prove nothing.
+- existing: true only for what the owner can use today: it is committed, the program gets to it when it runs as usual, it is switched on by default, and it has worked for real.
+  Code alone is not enough: false for what only tests use, what is off by default, what never worked for real, and what waits for a machine, for somebody or for an earlier step.
+  Small leftovers that keep nobody from using it do not count.
+- missing: for those with false, one plain sentence on what is still missing or what it waits for. The owner reads it as it is.
+  Where some of it is written, expectedFiles has to name that code, or the part shows as not started. missing can stay out when there is no code at all.
+- Split a part that holds both, or the half that works hides the one that does not.
+  Go through what the documents call pending, unverified, off by default, postponed or left for later, and find its place on the map.
 - A part is something the owner has a name for, not a folder. 5 to 15 of them, depending on the project, with a short title and one plain sentence each.
 - expectedFiles: real paths, globs allowed. Together they should cover the main code, each file in one part if possible. What is still to be built may leave them out.
 - edges: from what is needed to what needs it, as the code really calls it, not one long line.
 - verifyCmd: only a test command that exists, takes less than two minutes, needs no network and changes no files. Run it yourself first. Leave it out when there is none.
 - To correct it, store the whole map again: planlens map show > .planlens/map.json, change that, then planlens map set < .planlens/map.json. The new one replaces the old one.
-  Keep the ids: results and rules hang on them. Milestones that somebody has begun, and what the owner looked at, stay as they are.`,
+  Keep the ids: results and rules hang on them. Milestones that somebody has begun, and what the owner looked at, stay as they are.
+  When an open part can be used now, write existing: true and leave out missing. Whether it is done is for its checks to say.`,
 };
 
 /** What was piped in cannot be stored, in words that say what to change. */
@@ -137,8 +150,14 @@ function readMap(raw: unknown, planned: BlueprintNode[], locale: Locale): Bluepr
     const name = quote(node.title);
     if (typeof (written[i] as { existing?: unknown }).existing !== "boolean") {
       throw say(
-        `${name}没有写 existing：代码已经有了写 true，还没做写 false。`,
-        `${name} does not say existing: true when the code is there, false when it is still to be built.`,
+        `${name}没有写 existing：现在就用得上写 true，否则写 false。`,
+        `${name} does not say existing: true when it can be used today, false otherwise.`,
+      );
+    }
+    if (node.existing && node.missing) {
+      throw say(
+        `${name}写了 missing，就是还用不上：把 existing 写成 false。其实已经能用，就去掉 missing。`,
+        `${name} has something missing, so it cannot be used yet: write existing: false. Leave out missing when it can.`,
       );
     }
     if (node.existing && node.expectedFiles.every((pattern) => pattern.trim() === "")) {
@@ -185,6 +204,18 @@ function checkEdges(edges: BlueprintEdge[], ids: Set<string>, locale: Locale): v
     done.add(id);
   };
   for (const id of ids) follow(id, []);
+}
+
+/** Without a word on it, the owner would take what has code for something nobody has begun. */
+function checkOpenParts(nodes: BlueprintNode[], isOpenCode: OpenCode, locale: Locale): void {
+  const silent = nodes.filter((node) => !node.missing && isOpenCode(node));
+  if (silent.length === 0) return;
+  const names = silent.map(({ title }) => quote(title));
+  throw new MapProblem(
+    locale === "zh"
+      ? `这些块写着还没做，代码却已经在提交里了：${names.join("、")}。现在用得上就把 existing 写成 true；用不上就加一句 missing，说还差什么、在等什么。`
+      : `These parts are said to be open, but their code is committed: ${names.join(", ")}. Write existing: true for what can be used today. For the rest, say in missing what is still missing or what it waits for.`,
+  );
 }
 
 /** Parts whose code is not in the commit the map is drawn from. */
@@ -235,19 +266,58 @@ function listGaps(files: Iterable<string>, nodes: BlueprintNode[]) {
 
 const edgeKey = ({ from, to }: BlueprintEdge): string => `${from}\n${to}`;
 
+interface Standing {
+  /** What the owner said something about. */
+  judged: ReadonlySet<string>;
+  /** These, and parts of an earlier map that somebody has begun since. */
+  taken: ReadonlySet<string>;
+  /** Parts that were half finished on it. */
+  halfDone: ReadonlySet<string>;
+}
+
 /**
- * The plan with this map in it. `taken`: parts of an earlier map that somebody has begun, or that
- * the owner said something about. `kept`: what stays although it has the same id as a new part.
+ * Work somebody did under this plan is no part the project had before: that it can be used now is
+ * what an agent says, and whether it is done is for its checks to say, as with any milestone.
  */
+const asWork = (node: BlueprintNode): BlueprintNode => {
+  const { missing: _, ...work } = node;
+  return { ...work, existing: false };
+};
+
+/** An open part that somebody works on, with what the map says about it now. */
+function bringUpToDate(node: BlueprintNode, now: BlueprintNode, isJudged: boolean): BlueprintNode {
+  const { summary, expectedFiles, verifyCmd, look, missing } = now;
+  const work = asWork({
+    ...node,
+    // Its title stays: examples go by it. So does all of what the owner has judged.
+    ...(isJudged ? {} : { summary }),
+    ...(isJudged || expectedFiles.length === 0 ? {} : { expectedFiles }),
+    ...(isJudged || !verifyCmd ? {} : { verifyCmd }),
+    ...(isJudged || !look ? {} : { look }),
+  });
+  // The same words as before are about the day when nobody had begun.
+  return missing && missing !== node.missing ? { ...work, missing } : work;
+}
+
+/** The plan with this map in it. `kept`: what the map could not change. */
 function merge(
   current: Blueprint,
   map: Blueprint,
-  taken: Set<string>,
+  { judged, taken, halfDone }: Standing,
   { base, head }: { base?: string; head?: string },
 ) {
-  const kept = current.nodes.filter(({ id, existing }) => existing === undefined || taken.has(id));
+  const drawnAs = new Map(map.nodes.map((node) => [node.id, node]));
+  const kept = current.nodes
+    .filter(({ id, existing }) => existing === undefined || taken.has(id))
+    .map((node) => {
+      const now = drawnAs.get(node.id);
+      const isOpenPart = node.existing === false && now !== undefined;
+      return isOpenPart ? bringUpToDate(node, now, judged.has(node.id)) : node;
+    });
   const keptIds = new Set(kept.map(({ id }) => id));
-  const added = map.nodes.filter(({ id }) => !keptIds.has(id));
+  const added = map.nodes
+    .filter(({ id }) => !keptIds.has(id))
+    .map((node) => (halfDone.has(node.id) && !node.missing ? asWork(node) : node));
   const nodes = [...added, ...kept];
   const ids = new Set(nodes.map(({ id }) => id));
   const drawn = new Set(map.edges.map(edgeKey));
@@ -259,8 +329,10 @@ function merge(
       // Between two parts that were there, only the new map counts.
       (keptIds.has(edge.from) || keptIds.has(edge.to)),
   );
+  const isFixed = ({ id, existing }: BlueprintNode) => existing === undefined || judged.has(id);
+  const fixed = new Set(kept.filter(isFixed).map(({ id }) => id));
   return {
-    kept: map.nodes.filter(({ id }) => keptIds.has(id)),
+    kept: map.nodes.filter(({ id }) => fixed.has(id)),
     ids,
     plan: {
       ...current,
@@ -273,69 +345,73 @@ function merge(
   };
 }
 
-async function setMap(call: MapCall): Promise<CommandResult> {
-  const { root, locale, planPath } = call;
+/** What the agent that has stored a map should know, and what it should put right. */
+async function describeStored(
+  call: MapCall,
+  stored: {
+    map: Blueprint;
+    plan: Blueprint;
+    /** What stays as it was, by id. */
+    kept: string[];
+    /** Open parts that can be used now, by id. */
+    finished: ReadonlySet<string>;
+    mappedRef?: string;
+    head?: string;
+  },
+): Promise<string[]> {
+  const { map, plan, kept, finished, mappedRef, head } = stored;
+  const { root, locale } = call;
   const zh = locale === "zh";
-  const raw = await readPipedJson(call);
-  if (raw === undefined) return { output: HOW_TO[locale], exitCode: 0 };
-  const { blueprint: before, nodes: known } = await loadWorkspaceSnapshot(root, {
-    planPath,
-    readonly: true,
-  });
-  const map = readMap(raw, before.nodes, locale);
-  const begun = known.filter(
-    ({ humanState, status, workState }) =>
-      humanState !== "existing" && (status !== "not_started" || workState !== "waiting"),
-  );
-  const judged = loadReviewFromDisk(root)?.nodeSignoffs ?? [];
-  const taken = new Set([...begun.map(({ id }) => id), ...judged.map(({ nodeId }) => nodeId)]);
-
-  const head = (await getHeadSha(root).catch(() => "")) || undefined;
-  // Without anything in work nothing gets lost when the changes are counted from now.
-  const isFree = before.nodes.every(({ id, existing }) => existing !== undefined && !taken.has(id));
-  const pinned = before.baseRef && before.baseRef !== "HEAD" ? before.baseRef : undefined;
-  const base = isFree || !pinned ? head : pinned;
-  if (head) checkFiles(map.nodes, await listFilesAt(root, head), head, locale);
-
-  const commits = { base, head };
-  const draft = merge(before, map, taken, commits);
-  checkEdges(draft.plan.edges, draft.ids, locale);
-  const isUnnamed = before.title === path.basename(root) || before.nodes.length === 0;
-  const names = {
-    ...(isUnnamed && map.title !== UNNAMED ? { title: map.title } : {}),
-    ...(before.goal ? {} : { goal: map.goal }),
-  };
-  const plan = updateBlueprintFile(
-    root,
-    (current) => ({ ...merge(current, map, taken, commits).plan, ...names }),
-    { ...before, source: "blueprint-json", sourcePath: ".planlens/blueprint.json" },
-  );
-
-  const built = map.nodes.filter(({ existing }) => existing).length;
-  const open = map.nodes.length - built;
-  const gaps = listGaps(await listFiles(root), plan.nodes);
+  const files = await listFiles(root);
+  const inUse = map.nodes.filter(({ existing }) => existing);
+  const hasOwnCode = findOpenCode(map.nodes, files);
+  const gaps = listGaps(files, plan.nodes);
   const { files: newer = [] } =
-    (await findMapGap(root, { mappedRef: before.mappedRef, nodes: plan.nodes }, head ?? "")) ?? {};
+    (await findMapGap(root, { mappedRef, nodes: plan.nodes }, head ?? "")) ?? {};
   const folders = gaps.folders
     .map(([folder, n]) => (zh ? `${folder || "根目录"}（${n} 个）` : `${folder || "top"} (${n})`))
     .join(zh ? "、" : ", ");
-  const unrun = plan.nodes.filter(
-    ({ existing, verifyCmd = "" }) =>
-      existing && verifyCmd && !hasRunHere(root, asStored(root, verifyCmd)),
-  );
+  const unrun = plan.nodes.filter((node) => {
+    const { existing, verifyCmd = "" } = node;
+    const isBuilt = existing || hasOwnCode(node);
+    return isBuilt && verifyCmd && !hasRunHere(root, asStored(root, verifyCmd));
+  });
   const verify = projectCommand(
     `verify ${unrun.map(({ id }) => safeId(id)).join(" ")}`,
     root,
     locale,
   );
+  // Whoever splits a part easily leaves the files of the open half with the other one.
+  const bare = map.nodes
+    .filter((node) => node.missing && !hasOwnCode(node))
+    .map(({ title }) => quote(title));
+  const code = [...files].filter(isFeatureCode);
+  const unused = (await listUnused(root, inUse, { files, code })).map(({ title }) => quote(title));
+  const drawn = new Set(map.nodes.map(({ id }) => id));
+  const kinds = plan.nodes.filter(({ id }) => drawn.has(id));
+  const there = kinds.filter(({ existing }) => existing).length;
+  const done = kinds.filter(({ id }) => finished.has(id));
+  const open = kinds.length - there - done.length;
   const lines = [
     zh
-      ? `存好了：做好的 ${built} 块，还没做的 ${open} 块，依赖 ${map.edges.length} 条。`
-      : `Stored: ${built} part(s) built, ${open} still to build, ${map.edges.length} edge(s).`,
-    draft.kept.length > 0 &&
+      ? `存好了：已有 ${there} 块，没做完的 ${open} 块，依赖 ${map.edges.length} 条。`
+      : `Stored: ${there} part(s) in use, ${open} not finished, ${map.edges.length} edge(s).`,
+    done.length > 0 &&
       (zh
-        ? `这些没有动，因为计划里已经有了：${draft.kept.map(({ id }) => safeId(id)).join("、")}。`
-        : `Left alone, because the plan has them already: ${draft.kept.map(({ id }) => safeId(id)).join(", ")}.`),
+        ? `另外 ${done.length} 块是接着做完的：${done.map(({ title }) => quote(title)).join("、")}。算不算做完由检查说了算，检查要查得到刚补上的那截；没有检查的，补上 verifyCmd 或存一条例子。`
+        : `${done.length} more were finished since the last map: ${done.map(({ title }) => quote(title)).join(", ")}. Whether they are done is for their checks to say, and these have to cover what was added. Give those without one a verifyCmd or an example.`),
+    bare.length > 0 &&
+      (zh
+        ? `这几块写了还差什么，程序却没找到它自己的代码，会显示成“未开始”：${bare.join("、")}。已经写了一部分的，在 expectedFiles 里写明在哪；那些文件归在已有的块里的，先从那块拿出来，再存一次。还没动手的不用管。`
+        : `These parts say what is missing, but no code of their own was found, so they show as not started: ${bare.join(", ")}. Where some of it is written, name it in expectedFiles, take it out of the part in use that holds it, and store the map again. Those nobody has begun are fine.`),
+    unused.length > 0 &&
+      (zh
+        ? `写成已有的这几块，除了测试没有别的代码提到：${unused.join("、")}。本来就是单独打开的命令、脚本、页面，不用管；不是的话就是还没接上，把 existing 改成 false、写上 missing，再存一次。`
+        : `Nothing but tests mentions these parts, although they are said to be in use: ${unused.join(", ")}. That is fine for commands, scripts and pages people open on their own. Anything else was never connected: write existing: false and what is missing, and store the map again.`),
+    kept.length > 0 &&
+      (zh
+        ? `这些没有动，因为计划里已经有了：${kept.map(safeId).join("、")}。`
+        : `Left alone, because the plan has them already: ${kept.map(safeId).join(", ")}.`),
     newer.length > 0 &&
       (zh
         ? `画上次那张图之后新加的，这张图里也没有：${nameFiles(newer, "zh")}。是功能就补进来再存一次；不是就不用管，以后不再提。`
@@ -349,13 +425,93 @@ async function setMap(call: MapCall): Promise<CommandResult> {
         ? `有 ${unrun.length} 条检查还没在这里跑过。现在跑一遍：\`${verify}\`。没过的，说明命令写错了，或者那块本来就坏着：命令错了就改对再存一次，真坏了就告诉负责人。`
         : `${unrun.length} check(s) never ran here. Run them now: \`${verify}\`. When one fails, either its command is wrong, so correct it and store the map again, or that part is broken, so tell the owner.`),
   ];
-  return { output: lines.filter(Boolean).join("\n"), exitCode: 0 };
+  return lines.filter((line) => line !== false);
+}
+
+/** Somebody has begun with it, so that its checks tell how far it is, and no map does any more. */
+const isInHand = ({ humanState, status, workState, missing, isHalfDone }: ReconciledNode) =>
+  humanState !== "existing" &&
+  missing === undefined &&
+  !isHalfDone &&
+  (status !== "not_started" || workState !== "waiting");
+
+async function setMap(call: MapCall): Promise<CommandResult> {
+  const { root, locale, planPath } = call;
+  const raw = await readPipedJson(call);
+  if (raw === undefined) return { output: HOW_TO[locale], exitCode: 0 };
+  const { blueprint: before, nodes: known } = await loadWorkspaceSnapshot(root, {
+    planPath,
+    readonly: true,
+  });
+  const map = readMap(raw, before.nodes, locale);
+  const signoffs = loadReviewFromDisk(root)?.nodeSignoffs ?? [];
+  const judged = new Set(signoffs.map(({ nodeId }) => nodeId));
+  const halfDone = known.filter(({ isHalfDone }) => isHalfDone);
+  const standing: Standing = {
+    judged,
+    taken: new Set([...known.filter(isInHand).map(({ id }) => id), ...judged]),
+    halfDone: new Set(halfDone.map(({ id }) => id)),
+  };
+  const { taken } = standing;
+
+  const head = (await getHeadSha(root).catch(() => "")) || undefined;
+  // Without anything in work nothing gets lost when the changes are counted from now.
+  const isFree =
+    before.nodes.every(({ id, existing }) => existing !== undefined && !taken.has(id)) &&
+    halfDone.every(({ matchedFiles }) => matchedFiles.length === 0);
+  const pinned = before.baseRef && before.baseRef !== "HEAD" ? before.baseRef : undefined;
+  const base = isFree || !pinned ? head : pinned;
+  if (head) {
+    const committed = await listFilesAt(root, head);
+    checkFiles(map.nodes, committed, head, locale);
+    const open = map.nodes.filter(({ id }) => !taken.has(id) && !standing.halfDone.has(id));
+    checkOpenParts(open, findOpenCode(map.nodes, committed), locale);
+  }
+
+  const commits = { base, head };
+  const draft = merge(before, map, standing, commits);
+  checkEdges(draft.plan.edges, draft.ids, locale);
+  const isUnnamed = before.title === path.basename(root) || before.nodes.length === 0;
+  const names = {
+    ...(isUnnamed && map.title !== UNNAMED ? { title: map.title } : {}),
+    ...(before.goal ? {} : { goal: map.goal }),
+  };
+  const plan = updateBlueprintFile(
+    root,
+    (current) => ({ ...merge(current, map, standing, commits).plan, ...names }),
+    { ...before, source: "blueprint-json", sourcePath: ".planlens/blueprint.json" },
+  );
+
+  // Of what the map calls usable, that which it could not simply store as there.
+  const wasOpen = new Set(
+    before.nodes.filter(({ existing }) => existing === false).map(({ id }) => id),
+  );
+  const finished = new Set(
+    map.nodes
+      .filter(({ id, existing, missing }) => {
+        const isClaimed = existing || (standing.halfDone.has(id) && !missing);
+        return isClaimed && wasOpen.has(id) && (taken.has(id) || standing.halfDone.has(id));
+      })
+      .map(({ id }) => id),
+  );
+  const kept = draft.kept.map(({ id }) => id).filter((id) => !finished.has(id));
+  const { mappedRef } = before;
+  const lines = await describeStored(call, { map, plan, kept, finished, mappedRef, head });
+  return { output: lines.join("\n"), exitCode: 0 };
 }
 
 /** The map as it is, in the form in which it is stored again. */
 async function showMap({ root, locale, planPath }: MapCall): Promise<CommandResult> {
-  const { title, goal, nodes, edges } = loadBlueprintFromDisk(root, planPath);
-  const drawn = nodes.filter(({ existing, iterationId }) => existing !== undefined && !iterationId);
+  const snapshot = await loadWorkspaceSnapshot(root, { planPath, readonly: true });
+  const { title, goal, nodes, edges } = snapshot.blueprint;
+  const inHand = new Set(snapshot.nodes.filter(isInHand).map(({ id }) => id));
+  const drawn = nodes
+    .filter(({ existing, iterationId }) => existing !== undefined && !iterationId)
+    .map((node) => {
+      // What was missing before somebody began is no longer true.
+      const { missing: _, ...work } = node;
+      return inHand.has(node.id) ? work : node;
+    });
   if (drawn.length === 0) {
     throw new MapProblem(
       locale === "zh"

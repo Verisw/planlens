@@ -160,6 +160,7 @@ export interface Messages {
   humanAccepted: string;
   humanChecked: string;
   humanExisting: string;
+  humanUnfinished: string;
   humanWaiting: string;
   lifecycleStagePlan: string;
   lifecycleStageBuild: string;
@@ -639,6 +640,7 @@ export interface Messages {
   ownerFails: string;
   ownerUnchecked: string;
   ownerNoCheck: string;
+  ownerHalfDone: string;
   ownerMarks: string;
   ownerAccepted: string;
   ownerChecked: string;
@@ -798,6 +800,7 @@ export interface Messages {
   homeModules: string;
   homeOpenGroup: string;
   homeWaitingGroup: string;
+  homeUnfinishedGroup: string;
   homeOtherGroup: string;
   homeWholeProject: string;
   homeCodeUnreadable: string;
@@ -883,6 +886,7 @@ export interface Messages {
   gapFiles: string;
   gapGone: string;
   gapChanged: string;
+  gapWentOn: string;
   gapBtn: string;
   viewTabHome: string;
   cmdPaletteActionHome: string;
@@ -1032,6 +1036,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     humanAccepted: "Accepted",
     humanChecked: "Done",
     humanExisting: "Already there",
+    humanUnfinished: "Half finished",
     humanWaiting: "Not started",
     lifecycleStagePlan: "To decide",
     lifecycleStageBuild: "In progress",
@@ -1535,6 +1540,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     ownerFails: "What fails: {names}",
     ownerUnchecked: "Done once its check passes",
     ownerNoCheck: "nobody says how to look either: the AI's turn",
+    ownerHalfDone: "Half finished: {what}",
     ownerMarks: "{n} mark(s) like “{marker}” left in the code",
     ownerAccepted: "Accepted {date}",
     ownerChecked: "Checked, nothing to do for you",
@@ -1704,6 +1710,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     homeModules: "Parts",
     homeOpenGroup: "In progress",
     homeWaitingGroup: "Not begun yet",
+    homeUnfinishedGroup: "Not finished yet",
     homeOtherGroup: "Other parts",
     homeWholeProject: "The whole project",
     homeCodeUnreadable:
@@ -1755,7 +1762,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     areaNameLabel: "Name",
     areaChanged: "Files changed: {n}",
     baseTitle: "Existing code",
-    baseNote: "what the project already has",
+    baseNote: "what can be used today",
     baseFacts: "Files and commands",
     baseLoadFailed: "Could not read the project: {why}",
     baseChanged: "Files changed since the starting point: {n}",
@@ -1778,7 +1785,7 @@ export const MESSAGES: Record<Locale, Messages> = {
       "{path} (tasks: {n}) is not used by itself. To go on with it, run this in a terminal:",
     planOfferBtn: "Have an AI map what is built",
     planOfferNote:
-      "An AI reads the code, the commits and the documents, and maps what is built, what is still open and what builds on what. It changes nothing.",
+      "An AI reads the code, the commits and the documents, and maps what can be used today, what is not finished and why, and what builds on what. It changes nothing.",
     planAgainBtn: "Draw it again",
     planOfferBusy: "An AI is reading the project, the map will show up by itself...",
     planLooking: "Looking for AI tools...",
@@ -1796,6 +1803,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     gapFiles: "New code that is not on the map: {names}",
     gapGone: "Code no longer where it was: {names}",
     gapChanged: "Changed a lot since, so the text may be wrong: {names}",
+    gapWentOn: "Not finished then, and somebody went on with it: {names}",
     gapBtn: "Have an AI update the map",
     viewTabHome: "Home",
     cmdPaletteActionHome: "Go to Home",
@@ -1949,6 +1957,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     humanAccepted: "已验收",
     humanChecked: "做完了",
     humanExisting: "已有",
+    humanUnfinished: "做了一半",
     humanWaiting: "未开始",
     lifecycleStagePlan: "等你拍板",
     lifecycleStageBuild: "进行中",
@@ -2430,6 +2439,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     ownerFails: "没过的是：{names}",
     ownerUnchecked: "检查通过就算做完",
     ownerNoCheck: "也没写怎么看，轮到 AI 补",
+    ownerHalfDone: "做了一半：{what}",
     ownerMarks: "代码里有 {n} 处“{marker}”这类记号",
     ownerAccepted: "{date} 验收过",
     ownerChecked: "程序查过，不用你看",
@@ -2589,6 +2599,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     homeModules: "模块",
     homeOpenGroup: "进行中",
     homeWaitingGroup: "还没做",
+    homeUnfinishedGroup: "还没做完",
     homeOtherGroup: "其他部分",
     homeWholeProject: "整个项目",
     homeCodeUnreadable: "git 读不出代码，看不出改没改，也不会自动重跑：{reason}",
@@ -2637,7 +2648,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     areaNameLabel: "名字",
     areaChanged: "{n} 个文件改过",
     baseTitle: "存量",
-    baseNote: "项目里已经有的东西",
+    baseNote: "现在就能用的",
     baseFacts: "文件和命令",
     baseLoadFailed: "没读出来：{why}",
     baseChanged: "从起点到现在，改过 {n} 个文件。",
@@ -2658,7 +2669,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     basePlanNote: "{path}（{n} 个任务）没有自动采用。要接着做它，在终端运行：",
     planOfferBtn: "让 AI 画出已有功能",
     planOfferNote:
-      "AI 会读代码、提交记录和文档，画出哪些已经做好、哪些还没做、谁依赖谁。它只看，不改。",
+      "AI 会读代码、提交记录和文档，画出哪些现在就能用、哪些没做完、卡在哪、谁依赖谁。它只看，不改。",
     planAgainBtn: "重新画一遍",
     planOfferBusy: "AI 正在读代码，画好会自己出现...",
     planLooking: "正在找可用的 AI...",
@@ -2676,6 +2687,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     gapFiles: "图上还没有的新代码：{names}",
     gapGone: "代码已经不在原来的地方：{names}",
     gapChanged: "改了很多，说明可能过时：{names}",
+    gapWentOn: "当时没做完，之后有人接着做了：{names}",
     gapBtn: "让 AI 更新这张图",
     viewTabHome: "现状",
     cmdPaletteActionHome: "去“现状”",
@@ -2746,6 +2758,8 @@ export function getHumanStateLabel(state: HumanNodeState, locale: Locale): strin
       return t.humanAccepted;
     case "existing":
       return t.humanExisting;
+    case "unfinished":
+      return t.humanUnfinished;
     case "waiting":
       return t.humanWaiting;
   }

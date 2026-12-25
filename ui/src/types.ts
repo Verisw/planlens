@@ -28,8 +28,10 @@ export type HumanNodeState =
   /** Done, and its checks show it: nobody has to look. */
   | "checked"
   | "human_accepted"
-  /** The project had it before the plan began. */
+  /** It was in use before the plan began. */
   | "existing"
+  /** Some of it was there when the map was drawn, but nobody can use it yet: see `missing`. */
+  | "unfinished"
   | "waiting";
 
 /** Done, whoever says so: the owner, its checks, or the project that had it before the plan. */
@@ -436,13 +438,21 @@ export interface ReconciledNode {
   tryIt?: TryItSpec;
   /** What the owner does to see what no command can tell, and what should come out. */
   look?: string[];
+  /** What is still missing of a part nobody can use yet, or what it waits for. */
+  missing?: string;
   expectedFiles: string[];
   verifyCmd?: string;
   verifyCmdWarning?: string;
   status: NodeStatus;
   humanState: HumanNodeState;
   /** `humanState` without a verdict, an open question or trouble upstream. */
-  workState?: "waiting" | "in_progress" | "ready_for_review" | "checked" | "existing";
+  workState?:
+    | "waiting"
+    | "in_progress"
+    | "ready_for_review"
+    | "checked"
+    | "existing"
+    | "unfinished";
   /** Missing when the server is older than this page; see `checksOf`. */
   checks?: CheckLine;
   humanSignoff?: NodeSignoff;
@@ -901,6 +911,13 @@ export const HUMAN_STATE_META: Record<HumanNodeState, StatusMeta> = {
     badgeBg: "var(--pl-badge-success-bg)",
     badgeBorder: "var(--pl-badge-success-border)",
     badgeText: "var(--pl-badge-success-text)",
+  },
+  unfinished: {
+    label: "Half Finished",
+    dotColor: "var(--pl-badge-amber-dot)",
+    badgeBg: "var(--pl-badge-amber-bg)",
+    badgeBorder: "var(--pl-badge-amber-border)",
+    badgeText: "var(--pl-badge-amber-text)",
   },
   waiting: {
     label: "Waiting",

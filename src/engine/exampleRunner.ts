@@ -82,14 +82,8 @@ interface Surroundings {
   stop?: AbortSignal;
 }
 
-/** Tools print less when these tell them that an AI agent runs them. */
-const AGENT_VARIABLE =
-  /^(?:CLAUDECODE|(?:CLAUDE_CODE|CODEX|CURSOR|ANTIGRAVITY)_.*|GEMINI_CLI|(?:AI_)?AGENT|REPL_ID)$/;
-
 function envFor(root: string, tmp: string, check: ExampleCheck): NodeJS.ProcessEnv {
-  const own = Object.fromEntries(
-    Object.entries(checkEnv(root)).filter(([name]) => !AGENT_VARIABLE.test(name)),
-  );
+  const own = checkEnv(root);
   // Secrets are written as `$NAME`, and their values are mostly in a file no shell reads.
   const names = listVariables(check).map(({ name }) => name);
   const fromFiles = names.flatMap((name) => {

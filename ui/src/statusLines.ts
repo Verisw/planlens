@@ -208,6 +208,16 @@ export function describeOwner(
         text: hasOwnReason(node, false) ? t.ownerChoiceChanged : t.ownerBlocked,
         tone: "neutral",
       };
+    case "unfinished":
+    case "waiting": {
+      const { humanState, missing } = node;
+      if (!missing) return null;
+      const isBegun = humanState === "unfinished";
+      return {
+        text: isBegun ? fill(t.ownerHalfDone, { what: missing }) : missing,
+        tone: "neutral",
+      };
+    }
     default:
       return describeOpen(t, node);
   }
@@ -256,6 +266,12 @@ export function describeNode(
   const line = describeChecks(t, isUnknown ? { ...checks, level: "none" } : checks);
   // Red is for what should work: this goes back to the AI anyway.
   const isExpected = checks.level === "failed" && node.humanState === "needs_rework";
+  const { humanState, missing } = node;
+  if (!draft && humanState === "unfinished" && checks.level !== "failed" && !checks.lastFailed) {
+    // That the tests it has pass would be the wrong thing to read first.
+    const owner: StatusLine | null = missing ? { text: missing, tone: "neutral" } : null;
+    return { checks: { text: t.humanUnfinished, tone: "warn" }, owner };
+  }
   return {
     checks: isExpected ? { ...line, tone: "warn" } : line,
     owner: draft ? describeDraft(t, saved, draft, locale) : describeOwner(t, saved, locale),

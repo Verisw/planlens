@@ -51,6 +51,7 @@ const OWNER: Record<Locale, Record<HumanNodeState, string>> = {
     checked: "做完了",
     human_accepted: "验收过",
     existing: "已有",
+    unfinished: "做了一半",
     waiting: "未开始",
   },
   en: {
@@ -62,6 +63,7 @@ const OWNER: Record<Locale, Record<HumanNodeState, string>> = {
     checked: "[DONE]",
     human_accepted: "[ACCEPT]",
     existing: "[BEFORE]",
+    unfinished: "[HALF]",
     waiting: "[WAIT]",
   },
 };
@@ -111,6 +113,7 @@ function describeMilestone(node: ReconciledNode, zh: boolean): string[] {
     ...(isSentBack ? describeRework(node, locale).map((reason) => `< ${reason}`) : []),
     ...(broughtVerdict ? [`< ${describeBrought(broughtVerdict, zh)}`] : []),
     ...(open ? [`< ${open}`] : []),
+    ...(node.missing ? [`< ${node.missing}`] : []),
     ...describeDetails(node.checks, zh),
     ...(changedSinceAccepted
       ? [

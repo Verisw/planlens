@@ -362,7 +362,13 @@ export const ModuleCards: React.FC<ModuleCardsProps> = (props) => {
         </Group>
       )}
       {waiting.length > 0 && (
-        <Group title={t.homeWaitingGroup} count={waiting.length}>
+        <Group
+          title={
+            // What was begun once comes first.
+            waiting[0]?.humanState === "unfinished" ? t.homeUnfinishedGroup : t.homeWaitingGroup
+          }
+          count={waiting.length}
+        >
           {waiting.map(milestone)}
         </Group>
       )}

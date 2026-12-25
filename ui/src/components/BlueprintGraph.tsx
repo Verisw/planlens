@@ -128,7 +128,7 @@ function getLifecycleSegments(
   if (state === "needs_rework") {
     return ["var(--pl-seg-complete)", "var(--pl-seg-danger)", "var(--pl-seg-idle)"];
   }
-  if (state === "blocked_upstream") {
+  if (state === "blocked_upstream" || state === "unfinished") {
     return ["var(--pl-seg-complete)", "var(--pl-seg-warn)", "var(--pl-seg-idle)"];
   }
   if (state === "ready_for_review") {
@@ -518,7 +518,8 @@ export function computeEffectiveReworkDetails(
     const isSentBack = own.length > 0 || (upstream.length > 0 && !isAccepted && !isOld);
     if (isSentBack) {
       reworkDetailsByNode.set(id, [...own, ...upstream]);
-      states.set(id, own.length > 0 || isBegun(node) ? "needs_rework" : "blocked_upstream");
+      const isInHand = isBegun(node) && node.workState !== "unfinished";
+      states.set(id, own.length > 0 || isInHand ? "needs_rework" : "blocked_upstream");
     } else if (assumptionStates.some((asked) => !(answerTo(asked) ?? asked.decision))) {
       states.set(id, "needs_decision");
     } else if (isAccepted) {
@@ -904,6 +905,7 @@ export const BlueprintGraph: React.FC<BlueprintGraphProps> = ({
     const build: ReconciledNode[] = [];
     const verify: ReconciledNode[] = [];
     const done: ReconciledNode[] = [];
+    const unfinished: ReconciledNode[] = [];
     const waiting: ReconciledNode[] = [];
     for (const node of nodes) {
       const st = effectiveStates.get(node.id) ?? node.humanState;
@@ -915,6 +917,8 @@ export const BlueprintGraph: React.FC<BlueprintGraphProps> = ({
         verify.push(node);
       } else if (isFinished(st)) {
         done.push(node);
+      } else if (st === "unfinished") {
+        unfinished.push(node);
       } else {
         waiting.push(node);
       }
@@ -924,7 +928,8 @@ export const BlueprintGraph: React.FC<BlueprintGraphProps> = ({
     // Each of them counts, and all that is done on a milestone in work is one with it.
     const isApart = ({ nodeIds: [id] }: OtherWork) => !build.some((node) => node.id === id);
     const buildCount = build.length + work.filter(isApart).length;
-    return { plan, build: [...build, ...alsoInWork], buildCount, verify, done, waiting };
+    const inBuild = [...build, ...alsoInWork];
+    return { plan, build: inBuild, buildCount, verify, done, unfinished, waiting };
   }, [nodes, effectiveStates, work]);
 
   const cycleStageNode = (bucket: ReconciledNode[]) => {
@@ -1131,20 +1136,25 @@ export const BlueprintGraph: React.FC<BlueprintGraphProps> = ({
             </button>
           </>
         )}
-        {stageBuckets.waiting.length > 0 && (
-          <>
-            <span className="select-none text-[var(--pl-border-strong)]" aria-hidden="true">
-              ·
-            </span>
-            <button
-              type="button"
-              onClick={() => cycleStageNode(stageBuckets.waiting)}
-              className="motion-surface caption-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-0.5 text-[var(--pl-text-muted)] hover:border-[var(--pl-border-strong)] hover:text-[var(--pl-text-primary)] active:scale-[0.98] tabular-nums focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
-            >
-              <span>{t.lifecycleStageWaiting}</span>
-              <span className="font-mono">{stageBuckets.waiting.length}</span>
-            </button>
-          </>
+        {[
+          { label: t.humanUnfinished, bucket: stageBuckets.unfinished },
+          { label: t.lifecycleStageWaiting, bucket: stageBuckets.waiting },
+        ].map(({ label, bucket }) =>
+          bucket.length === 0 ? null : (
+            <React.Fragment key={label}>
+              <span className="select-none text-[var(--pl-border-strong)]" aria-hidden="true">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={() => cycleStageNode(bucket)}
+                className="motion-surface caption-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--pl-border)] bg-[var(--pl-surface-elevated)] px-2.5 py-0.5 text-[var(--pl-text-muted)] hover:border-[var(--pl-border-strong)] hover:text-[var(--pl-text-primary)] active:scale-[0.98] tabular-nums focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pl-ring-focus)]"
+              >
+                <span>{label}</span>
+                <span className="font-mono">{bucket.length}</span>
+              </button>
+            </React.Fragment>
+          ),
         )}
         {expandedIterationIds.size > 0 && (
           <button

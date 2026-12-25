@@ -6,6 +6,7 @@ import { matchGlob } from "./glob.js";
 import { isFromRepository, ownRecords, readJournal } from "./journal.js";
 import { maskKnownSecrets } from "./knownSecrets.js";
 import {
+  isBuilt,
   isFinished,
   isFinishedButFailing,
   type ReconciledNode,
@@ -688,6 +689,10 @@ function compileContextPacket(params: {
         item.unfilled),
   );
 
+  /** Or whoever builds on it would take it for granted. */
+  const lackOf = ({ missing }: ReconciledNode): string =>
+    missing ? `${zh ? " 还差：" : " Still missing: "}${shortenText(missing, 100)}` : "";
+
   const buildTier2Lines = (includeDeltas: boolean): string[] => {
     if (tier2UpstreamNodes.length === 0 && tier2ActiveSiblings.length === 0) {
       return [];
@@ -697,7 +702,7 @@ function compileContextPacket(params: {
     ];
     for (const n of tier2UpstreamNodes) {
       lines.push(
-        `- **[${n.id}] ${n.title}** (${n.humanState}/${n.status}): ${shortenText(n.summary, 140)}`,
+        `- **[${n.id}] ${n.title}** (${n.humanState}/${n.status}): ${shortenText(n.summary, 140)}${lackOf(n)}`,
       );
       if (includeDeltas && n.behaviorDeltas && n.behaviorDeltas.length > 0) {
         for (const delta of n.behaviorDeltas.slice(0, 2)) {
@@ -792,7 +797,7 @@ function compileContextPacket(params: {
       const verifyTag = n.verifyCmd ? `; verify: \`${n.verifyCmd}\`` : "";
       if (mode === "full") {
         lines.push(
-          `- [${n.id}] **${n.title}** — ${shortenText(n.summary, 90)} (${n.expectedFiles.length} files${verifyTag})`,
+          `- [${n.id}] **${n.title}** — ${shortenText(n.summary, 90)}${lackOf(n)} (${n.expectedFiles.length} files${verifyTag})`,
         );
       } else if (mode === "compact") {
         compacted += 1;
@@ -1010,7 +1015,7 @@ export function buildProjectContextSnapshot(params: {
 
   const acceptedContracts: ContextNodeContract[] = [];
   for (const node of snapshot.nodes) {
-    if (isFinished(node) || node.status === "verified") {
+    if (isBuilt(node)) {
       // A delivered milestone can count as verified without a result.
       const fresh = node.status === "verified" && node.latestEvidence !== null;
       acceptedContracts.push({

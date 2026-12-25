@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } 
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createExclusive, withFileLock } from "./fileStore.js";
+import { ownerEnv } from "./ownerEnv.js";
 import { realFolder } from "./projectRoot.js";
 
 /** Relative to the project folder. */
@@ -31,9 +32,12 @@ export function createChecksFolder(root: string): void {
   createExclusive(checksFile(root, ".gitignore"), "*\n");
 }
 
-/** A check may itself be written as a `planlens` command, which has to know where it runs. */
+/**
+ * The same whoever asks for a check. One may itself be written as a `planlens` command, which has to
+ * know where it runs.
+ */
 export function checkEnv(root: string): NodeJS.ProcessEnv {
-  return { ...process.env, [CHECKING_ENV]: realFolder(root) };
+  return { ...ownerEnv(), [CHECKING_ENV]: realFolder(root) };
 }
 
 function isInsideCheck(root: string): boolean {

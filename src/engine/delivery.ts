@@ -367,7 +367,7 @@ export async function getDeliveryStatus(
     planned
       .filter((node) => states.includes(node.humanState) && !isBare(node))
       .map(({ title }) => title);
-  const undone = namesIn("waiting", "in_progress", "blocked_upstream");
+  const undone = namesIn("waiting", "unfinished", "in_progress", "blocked_upstream");
   if (undone.length > 0) {
     blockers.push(
       isZh

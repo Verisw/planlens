@@ -480,7 +480,6 @@ describe.skipIf(process.platform === "win32")("ending a process that runs a chec
         cwd: project.dir,
         env: {
           ...process.env,
-          PLANLENS_DISPATCH: "",
           PLANLENS_REGISTRY_PATH: path.join(project.dir, ".registry.json"),
         },
         stdio: ["ignore", "pipe", "ignore"],

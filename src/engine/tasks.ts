@@ -86,6 +86,7 @@ const AI_TURN = new Set<ReconciledNode["humanState"]>([
   "needs_rework",
   "blocked_upstream",
   "in_progress",
+  "unfinished",
   "waiting",
 ]);
 

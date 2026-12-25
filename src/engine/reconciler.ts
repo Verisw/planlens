@@ -1,7 +1,7 @@
 import { hasFailed, isSameCommand, pickResult } from "./attribution.js";
 import type { CodeGap, ExampleView } from "./exampleViews.js";
 import type { ChangedFileInfo, GitSnapshot } from "./gitInspector.js";
-import { matchGlob } from "./glob.js";
+import { matcherOf, matchGlob } from "./glob.js";
 import { type HonestyFinding, isTestFile } from "./honestyScanner.js";
 import {
   type CheckLine,
@@ -42,13 +42,25 @@ export type HumanNodeState =
   /** Done, and its checks show it, or did before it was committed: nobody has to look. */
   | "checked"
   | "human_accepted"
-  /** The project had it before the plan began. */
+  /** It was in use before the plan began. */
   | "existing"
+  /** Some of it was there when the map was drawn, but nobody can use it yet: see `missing`. */
+  | "unfinished"
   | "waiting";
 
 /** Done, whoever says so: the owner, its checks, or the project that had it before the plan. */
 export const isFinished = ({ humanState }: { humanState?: string }): boolean =>
   humanState === "human_accepted" || humanState === "checked" || humanState === "existing";
+
+/**
+ * What new work builds on and does not repeat. A check that passes counts as well, although the
+ * owner may still have to look, but not for what is known to lack something.
+ */
+export const isBuilt = (node: {
+  humanState?: string;
+  status?: string;
+  missing?: string;
+}): boolean => isFinished(node) || (node.status === "verified" && node.missing === undefined);
 
 export interface ReworkDetail {
   kind: "signoff" | "override" | "reject" | "upstream";
@@ -135,6 +147,10 @@ export interface ReconciledNode {
   tryIt?: TryItSpec;
   /** See `BlueprintNode`. */
   look?: string[];
+  /** The same, as long as it holds. When somebody takes the part up, its checks tell how far it is. */
+  missing?: string;
+  /** It had code when the map was drawn, and only a new map can say that nothing is missing any more. */
+  isHalfDone?: true;
   expectedFiles: string[];
   verifyCmd?: string;
   verifyCmdWarning?: string;
@@ -142,7 +158,7 @@ export interface ReconciledNode {
   status: NodeStatus;
   humanState: HumanNodeState;
   /** What `humanState` is without a verdict, an open question or trouble upstream. */
-  workState: "waiting" | "in_progress" | "ready_for_review" | "checked" | "existing";
+  workState: "waiting" | "in_progress" | "ready_for_review" | "checked" | "existing" | "unfinished";
   checks: CheckLine;
   humanSignoff?: NodeSignoff;
   /** Only the repository says so, so that it waits for the owner to say the same here. */
@@ -378,6 +394,8 @@ function listPasses(node: ReconciledNode, examples: ExampleView[]): Pass[] {
 function findMissing(
   node: ReconciledNode,
   examples: ExampleView[],
+  /** Its files were there before anything was counted as changed. */
+  hadCode: boolean,
 ): ReconciledNode["openBecause"] | undefined {
   const { latestEvidence: run, unmatchedExpectedGlobs, verifyCmd, look = [] } = node;
   const made = listMadeFor(node, examples);
@@ -387,7 +405,8 @@ function findMissing(
   // Also on older code: until it passes, nobody knows that it was mended.
   if (run && hasFailed(run)) failing.push(run.cmd);
   if (failing.length > 0) return { failing };
-  const isBegun = run !== null || hasShownResult(node.checks) || node.broughtVerdict !== undefined;
+  const isBegun =
+    hadCode || run !== null || hasShownResult(node.checks) || node.broughtVerdict !== undefined;
   if (!isBegun && unmatchedExpectedGlobs.length > 0) return { files: unmatchedExpectedGlobs };
   if (verifyCmd?.trim() || made.length > 0 || run) {
     return isShown(node, examples) ? undefined : { unchecked: true };
@@ -456,6 +475,8 @@ export function reconcileState(params: {
   brought?: NodeSignoff[];
   /** Whether the commit the map was drawn from holds any of its files. Without it, the plan is believed. */
   wasThere?: (node: BlueprintNode) => boolean;
+  /** Whether that commit holds code of its own for a part the map calls open. */
+  hadCode?: (node: BlueprintNode) => boolean;
   /** The files that changed since the map was drawn, where the plan began earlier than that. */
   sinceMap?: ReadonlySet<string>;
   /** Whether its own check has passed on work that was committed. */
@@ -554,6 +575,14 @@ export function reconcileState(params: {
       .map(({ id }) => id),
   );
   const isExisting = ({ id }: Pick<BlueprintNode, "id">) => existing.has(id);
+  /** Open parts of a map that somebody had begun when it was drawn. */
+  const hadCode = new Set(
+    blueprint.nodes.filter((node) => params.hadCode?.(node)).map(({ id }) => id),
+  );
+  /** What was missing on that day. */
+  const missingIn = new Map(blueprint.nodes.map(({ id, missing }) => [id, missing]));
+  const isHalfDone = ({ id }: Pick<BlueprintNode, "id">) =>
+    hadCode.has(id) && missingIn.get(id) !== undefined;
 
   const covers = ({ expectedFiles }: Pick<BlueprintNode, "expectedFiles">, file: string) =>
     expectedFiles.some((pattern) => matchGlob(pattern, file));
@@ -571,6 +600,9 @@ export function reconcileState(params: {
       claims.set(path, (claims.get(path) ?? 0) + 1);
     }
   }
+  const isInUse = matcherOf(
+    blueprint.nodes.filter(isExisting).flatMap(({ expectedFiles }) => expectedFiles),
+  );
   /** Those that somebody works on or has built, whatever the owner said about them. */
   const inWork = new Set<string>();
 
@@ -612,11 +644,16 @@ export function reconcileState(params: {
 
     // Building one milestone often changes files that others list as well. Those have only begun
     // once a file of their own has changed, or all they list.
-    const isAllTouched = changedFiles.length > 0 && unmatchedExpectedGlobs.length === 0;
-    const hasOwnChange = changedFiles.some(({ path }) => claims.get(path) === 1);
+    // Nobody asked for what a map calls open: there, a change to a part in use is only that.
+    const ownChanges =
+      node.existing === false ? changedFiles.filter(({ path }) => !isInUse(path)) : changedFiles;
+    const isAllTouched = ownChanges.length > 0 && unmatchedExpectedGlobs.length === 0;
+    const hasOwnChange = ownChanges.some(({ path }) => claims.get(path) === 1);
+    // A check that passes says nothing about what is missing. Once nothing is, it decides.
+    const hasSign = node.missing === undefined && (latestEvidence || hadCode.has(node.id));
     const isJudged = humanSignoff !== undefined || batchOf(node) !== undefined;
     const brought = isJudged ? undefined : broughtByNodeId.get(node.id);
-    if (latestEvidence || isAllTouched || hasOwnChange || brought) inWork.add(node.id);
+    if (hasSign || isAllTouched || hasOwnChange || brought) inWork.add(node.id);
     const isCounted = isJudged || isExisting(node) || inWork.has(node.id);
     const matchedFiles = isCounted ? changedFiles : [];
 
@@ -756,6 +793,7 @@ export function reconcileState(params: {
    */
   const hasStarted = (node: ReconciledNode): boolean =>
     isExisting(node) ||
+    hadCode.has(node.id) ||
     batchOf(node) !== undefined ||
     node.broughtVerdict !== undefined ||
     node.matchedFiles.length > 0 ||
@@ -1030,19 +1068,20 @@ export function reconcileState(params: {
       listPasses(node, examples).length > 0 ||
       (node.status === "verified" && node.checks.level !== "failed");
 
-    const missing = findMissing(node, examples);
+    const missing = findMissing(node, examples, hadCode.has(node.id));
     const isStrangers = node.broughtVerdict !== undefined;
+    const isRunning =
+      matchedExec?.terminalState !== "closed" &&
+      (matchedExec?.status === "running" || matchedExec?.status === "dispatched");
     node.workState = ((): ReconciledNode["workState"] => {
       if (isExisting(node)) return "existing";
+      if (isHalfDone(node)) return isRunning ? "in_progress" : "unfinished";
+      const isUntouched = missingIn.get(node.id) !== undefined && !inWork.has(node.id);
+      if (isUntouched) return isRunning ? "in_progress" : "waiting";
       // Nobody has to click for that. When it breaks from now on, that is news.
       const isKept = !isElsewhere && !isStrangers && !node.look && params.isKept?.(node);
       if (isKept) return "checked";
-      if (!inWork.has(node.id) || isElsewhere) {
-        const isRunning =
-          matchedExec?.terminalState !== "closed" &&
-          (matchedExec?.status === "running" || matchedExec?.status === "dispatched");
-        return isRunning ? "in_progress" : "waiting";
-      }
+      if (!inWork.has(node.id) || isElsewhere) return isRunning ? "in_progress" : "waiting";
       // Whether the request of a stranger is met, no check tells.
       const isEnough = !missing || (isStrangers && isUnknown(missing));
       if (allDeleted || !isEnough) return "in_progress";
@@ -1056,12 +1095,17 @@ export function reconcileState(params: {
         ? "ready_for_review"
         : "in_progress";
 
+    const isLeftOpen = node.workState === "unfinished" || node.workState === "waiting";
+    const lack = isLeftOpen ? missingIn.get(node.id) : undefined;
+    if (lack && !isAccepted) node.missing = lack;
+    if (isHalfDone(node)) node.isHalfDone = true;
     const hasOwnReason = details.some(({ kind }) => kind !== "upstream");
     const isSentBack = hasOwnReason || (reasons.length > 0 && !isAccepted && !countsAsExisting);
     if (isSentBack) {
       node.reworkReasons = reasons;
       node.reworkDetails = details;
-      node.humanState = hasOwnReason || isStarted ? "needs_rework" : "blocked_upstream";
+      const isInHand = isStarted && node.missing === undefined;
+      node.humanState = hasOwnReason || isInHand ? "needs_rework" : "blocked_upstream";
     } else if (hasPendingAssumption) {
       node.humanState = "needs_decision";
     } else {
@@ -1190,7 +1234,9 @@ export function reconcileState(params: {
   // Where nothing planned is left to build, no change can be outside of the plan. A project that is
   // older than its plan also changes without one, except while somebody builds a milestone.
   const isInWork = (node: ReconciledNode) =>
-    !isFinished(node) && (node.status !== "not_started" || node.workState !== "waiting");
+    !isFinished(node) &&
+    node.missing === undefined &&
+    (node.status !== "not_started" || node.workState !== "waiting");
   const hasOpenPlan = nodes.some(
     (node) => !isExisting(node) && !batchOf(node) && (existing.size === 0 || isInWork(node)),
   );

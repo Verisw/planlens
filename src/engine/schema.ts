@@ -76,10 +76,12 @@ export interface BlueprintNode {
   summary: string;
   iterationId?: string;
   /**
-   * Only for parts of a map, see `projectMap.ts`. true: the project had it before the plan began, so
-   * nobody has to accept it, but it must keep working. false: still to be built.
+   * Only for parts of a map, see `projectMap.ts`. true: it was in use before the plan began, so
+   * nobody has to accept it, but it must keep working. false: nobody can use it yet.
    */
   existing?: boolean;
+  /** Only for a part nobody can use yet: what is still missing, or what it waits for. */
+  missing?: string;
   origin?: NodeOrigin;
   concreteExample?: ConcreteExample;
   behaviorDeltas?: string[];
@@ -508,6 +510,7 @@ export function validateBlueprint(raw: unknown): Blueprint {
     if (existing !== undefined && typeof existing !== "boolean") {
       throw new Error(`Invalid nodes[${index}].existing: expected true or false`);
     }
+    const missing = assertOptionalString(nodeRaw.missing, `nodes[${index}].missing`)?.trim();
     const look =
       nodeRaw.look === undefined
         ? undefined
@@ -521,6 +524,7 @@ export function validateBlueprint(raw: unknown): Blueprint {
     };
     if (iterationId !== undefined) node.iterationId = iterationId;
     if (existing !== undefined) node.existing = existing;
+    if (missing) node.missing = missing;
     if (origin !== undefined) node.origin = origin;
     if (concreteExample !== undefined) node.concreteExample = concreteExample;
     if (behaviorDeltas !== undefined) node.behaviorDeltas = behaviorDeltas;

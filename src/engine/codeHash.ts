@@ -187,7 +187,7 @@ function readIgnored(topLevel: string, ignored: string[]): Map<string, string> |
 interface GitAnswer {
   stdout: string;
   stderr: string;
-  /** Null when git was not found or was stopped. */
+  /** Null when git was not found, was stopped or could not even be asked. */
   exitCode: number | null;
 }
 
@@ -209,12 +209,17 @@ export const askGit = (
       maxBuffer: MAX_GIT_OUTPUT,
       timeout: limitMs,
     };
-    const { stdin } = execFile("git", args, options, (error, stdout, stderr) => {
-      const code = error ? error.code : 0;
-      resolve({ stdout, stderr, exitCode: typeof code === "number" ? code : null });
-    });
-    // One that ends early does not read it, which its answer tells.
-    stdin?.on("error", () => undefined).end(input);
+    try {
+      const { stdin } = execFile("git", args, options, (error, stdout, stderr) => {
+        const code = error ? error.code : 0;
+        resolve({ stdout, stderr, exitCode: typeof code === "number" ? code : null });
+      });
+      // One that ends early does not read it, which its answer tells.
+      stdin?.on("error", () => undefined).end(input);
+    } catch (error) {
+      // More arguments than the system takes are refused at once.
+      resolve({ stdout: "", stderr: String(error), exitCode: null });
+    }
   });
 
 const reasonOf = ({ stderr }: GitAnswer): Error =>

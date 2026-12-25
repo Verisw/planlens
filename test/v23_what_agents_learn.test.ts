@@ -27,7 +27,9 @@ describe("what an agent learns about the project when it begins", () => {
     const text = await learn();
     expect(lineOf(text, "later")).toBeUndefined();
     expect(text).toContain("下一步：没有正在做的，等负责人提新需求。");
-    expect(text).toMatch(/- 报表 \(later\): 未开始 - 画图那天还没做，动手前先看代码和别的分支/);
+    expect(text).toMatch(
+      /- 报表 \(later\): 未开始\n做了一半和未开始的，写的是画图那天的情况，动手前先看/,
+    );
   });
 
   it("is compared with the code as it is, also before a commit", async () => {

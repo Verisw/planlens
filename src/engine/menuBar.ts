@@ -12,6 +12,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { ownerEnv } from "./ownerEnv.js";
 
 /**
  * The app in the menu bar of a Mac: how the projects stand, at a glance and without a browser. It is
@@ -36,7 +37,7 @@ export type MenuBarResult =
   | { state: "failed"; detail: string };
 
 const works = (command: string, args: string[]): Promise<boolean> =>
-  run(command, args).then(
+  run(command, args, { env: ownerEnv() }).then(
     () => true,
     () => false,
   );

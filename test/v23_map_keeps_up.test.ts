@@ -115,7 +115,7 @@ describe("what the map does not show yet", () => {
     const chat = { ...LOGIN, id: "chat", title: "客服", expectedFiles: ["src/chat/**"] };
     const { stdout, stderr, status } = project.draw({ ...MAP, nodes: [...MAP.nodes, chat] });
     expect(status, stderr).toBe(0);
-    expect(stdout).toContain("做好的 3 块");
+    expect(stdout).toContain("已有 3 块");
     const look = async () => {
       const { nodes, blueprint } = await loadWorkspaceSnapshot(project.dir);
       const of = (id: string) => nodes.find((node) => node.id === id)!;

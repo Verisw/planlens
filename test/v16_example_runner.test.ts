@@ -453,24 +453,23 @@ describe("when it has to end early", () => {
 
 describe("the surroundings of a command", () => {
   it("are the same whoever runs it: no agent, no colours, a new folder, no input", async () => {
-    const hints = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX", "GEMINI_CLI"];
-    hints.push("CURSOR_TRACE_ID", "ANTIGRAVITY_AGENT", "AGENT", "AI_AGENT", "REPL_ID");
-    for (const name of hints) vi.stubEnv(name, "1");
+    vi.stubEnv("CLAUDECODE", "1");
     vi.stubEnv("FORCE_COLOR", "3");
     project.write(
       "look.cjs",
       `const fs = require("node:fs");
-       const { PLANLENS_TMP: tmp, NO_COLOR, FORCE_COLOR, PLANLENS_CHECKING } = process.env;
-       const hints = ${JSON.stringify(hints)}.filter((name) => name in process.env);
+       const { PLANLENS_TMP: tmp, CLAUDECODE = "", NO_COLOR, FORCE_COLOR, PLANLENS_CHECKING } =
+         process.env;
        const input = fs.readFileSync(0, "utf8");
        const left = fs.readdirSync(tmp);
-       console.log(JSON.stringify({ hints, NO_COLOR, FORCE_COLOR, PLANLENS_CHECKING, left, input }));
+       const surroundings = { CLAUDECODE, NO_COLOR, FORCE_COLOR, PLANLENS_CHECKING };
+       console.log(JSON.stringify({ ...surroundings, left, input }));
        fs.appendFileSync("${NOTES}", tmp + "\\n");
        fs.writeFileSync(tmp + "/out.csv", "1");
        console.error("wrote " + tmp + "/out.csv");`,
     );
     const json = {
-      hints: [],
+      CLAUDECODE: "",
       NO_COLOR: "1",
       FORCE_COLOR: "0",
       PLANLENS_CHECKING: dir,

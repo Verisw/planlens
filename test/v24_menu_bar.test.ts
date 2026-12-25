@@ -24,7 +24,10 @@ beforeEach(() => {
   tool("codesign", "exit 0");
   tool("pkill", "exit 1");
   tool("pgrep", "exit 1");
-  tool("open", `[ "$1" = -n ] && echo '{"isVisible":true}' > "$HOME/.planlens/menubar.json"`);
+  tool(
+    "open",
+    `env > "$HOME/opened-with"; [ "$1" = -n ] && echo '{"isVisible":true}' > "$HOME/.planlens/menubar.json"`,
+  );
 });
 afterEach(() => project.remove());
 
@@ -36,7 +39,11 @@ function tool(name: string, script: string): void {
 }
 const menubar = (...args: string[]) =>
   project.cli(["menubar", ...args], {
-    env: { HOME: home, PATH: `${path.join(home, "bin")}:${process.env.PATH}` },
+    env: {
+      HOME: home,
+      PATH: `${path.join(home, "bin")}:${process.env.PATH}`,
+      CLAUDE_CODE_SESSION_ID: "s",
+    },
   });
 const app = () => path.join(home, "Applications/PlanLens.app");
 const inApp = (file: string) => readFileSync(path.join(app(), "Contents", file), "utf8");
@@ -55,6 +62,10 @@ describe.runIf(process.platform === "darwin")("PlanLens in the menu bar of a Mac
     expect(inApp("Info.plist")).toContain("<string>PlanLens</string>");
     expect(existsSync(path.join(app(), "Contents/Resources/PlanLens.icns"))).toBe(true);
     expect(readdirSync(path.dirname(app()))).toEqual(["PlanLens.app"]);
+    // It outlives the session of the agent that installed it.
+    const surroundings = readFileSync(path.join(home, "opened-with"), "utf8");
+    expect(surroundings).toContain(`HOME=${home}`);
+    expect(surroundings).not.toContain("CLAUDE_CODE_SESSION_ID");
 
     expect(menubar("--remove").stdout).toContain("拿掉了");
     expect(existsSync(app())).toBe(false);

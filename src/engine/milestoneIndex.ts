@@ -3,7 +3,7 @@ import { matcherOf } from "./glob.js";
 import type { JournalEntry } from "./journal.js";
 import { listSinceMap } from "./mapGap.js";
 import { quoteMemoryText, safeId } from "./memoryText.js";
-import { isFinished, type WorkbenchSnapshot } from "./reconciler.js";
+import { isBuilt, type WorkbenchSnapshot } from "./reconciler.js";
 import type { Blueprint, BlueprintEdge, BlueprintIteration } from "./schema.js";
 import { projectCommand } from "./selfCommand.js";
 
@@ -51,7 +51,7 @@ export function listMilestones(
     const at = node.iterationId ? deliveredAt.get(node.iterationId) : undefined;
     const needs = (plan.edges ?? []).filter(({ to }) => to === node.id).map(({ from }) => from);
     // What a milestone was once meant to do is history, and nobody brings that up to date.
-    const part = node.existing && { summary: node.summary ?? "", needs };
+    const part = node.existing !== undefined && { summary: node.summary ?? "", needs };
     byId.set(node.id, {
       id: node.id,
       title: node.title,
@@ -89,11 +89,7 @@ export function listBuiltMilestones(
   entries: JournalEntry[],
   exceptId?: string,
 ): Milestone[] {
-  const built = new Set(
-    snapshot.nodes
-      .filter((node) => isFinished(node) || node.status === "verified")
-      .map((node) => node.id),
-  );
+  const built = new Set(snapshot.nodes.filter(isBuilt).map(({ id }) => id));
   return listMilestones(snapshot.blueprint, entries).filter(
     (item) => item.id !== exceptId && (item.delivered || built.has(item.id)),
   );

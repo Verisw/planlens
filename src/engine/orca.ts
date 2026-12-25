@@ -11,6 +11,7 @@ import {
   registerFleetServer,
 } from "./fleetRegistry.js";
 import { getHeadSha } from "./gitInspector.js";
+import { ownerEnv } from "./ownerEnv.js";
 import { type RunnerModelOption, resolveExecutable } from "./runners.js";
 import { atomicWriteJson } from "./schema.js";
 
@@ -572,7 +573,7 @@ export async function spawnPlanlensWorker(params: {
     cwd: normalizedTarget,
     detached: true,
     stdio: "ignore",
-    env: { ...process.env, ...pickAgentFolders(env), ...pickAgentFolders() },
+    env: { ...ownerEnv(), ...pickAgentFolders(env), ...pickAgentFolders() },
   });
 
   let earlyError: Error | null = null;
