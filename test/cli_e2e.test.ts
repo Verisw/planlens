@@ -143,6 +143,19 @@ describe("planlens CLI end-to-end", () => {
     expect(`${res.stdout}\n${res.stderr}`.toLowerCase()).toContain("commit");
   });
 
+  it("does its work without a word of complaint when nobody reads its output to the end", async () => {
+    const { dir } = initTempGitRepo();
+    const child = spawn(process.execPath, [CLI_PATH, "init"], { cwd: dir });
+    let complaint = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      complaint += chunk.toString();
+    });
+    child.stdout.destroy();
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    expect({ code, complaint }).toEqual({ code: 0, complaint: "" });
+    expect(existsSync(path.join(dir, ".planlens", "blueprint.json"))).toBe(true);
+  });
+
   it("status reports not_started (exit 0), detects scope drift (exit 2), and verify updates evidence", async () => {
     const { dir, headSha } = initTempGitRepo();
 

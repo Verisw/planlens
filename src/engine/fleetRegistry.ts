@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Attention, AttentionItem } from "./attention.js";
 import type { CardsView } from "./cards.js";
+import type { Crew } from "./crews.js";
 import type { ExampleView } from "./exampleViews.js";
 import { withFileLock } from "./fileStore.js";
 import type { CheckLine } from "./milestoneChecks.js";
@@ -13,7 +14,7 @@ import type { FileProblem } from "./planProblem.js";
 import { isFinished, isFinishedButFailing } from "./reconciler.js";
 import { atomicWriteJson } from "./schema.js";
 import { describeStanding, isBrokenNow, type Standing } from "./standing.js";
-import { nameWork } from "./workName.js";
+import { countCrew, nameCrew, nameWork } from "./workName.js";
 
 export interface FleetRegistryEntry {
   workspaceId: string;
@@ -88,6 +89,8 @@ export interface FleetServerStatus {
   attentionItems: FleetAttentionItem[];
   /** What somebody is at comes first. */
   inWork: FleetWork[];
+  /** One line for each agent that leads others: what it is and how far. Missing when there is none. */
+  crews?: string[];
   /** With it, the numbers above are not zero but unknown. */
   problem?: FleetProblem;
   orcaWorktreeId?: string;
@@ -343,6 +346,7 @@ interface ProbeStatePayload {
   attention?: Attention;
   cards?: CardsView;
   otherWork?: OtherWork[];
+  crews?: Crew[];
   summary?: {
     pendingAssumptionsCount?: number;
     needsReworkCount?: number;
@@ -475,6 +479,10 @@ export function describeFleetServer(
     listFromNodes(nodes);
   const standing = standingOf(state, locale);
 
+  const crews = (state.crews ?? []).map((crew) => {
+    const count = countCrew(crew, locale);
+    return `${nameCrew(crew, locale)}${locale === "zh" ? "：" : ": "}${count}`;
+  });
   return {
     workspaceId: entry.workspaceId,
     name: entry.name,
@@ -499,6 +507,7 @@ export function describeFleetServer(
     ...(standing ? { standing } : {}),
     attentionItems,
     inWork: describeInWork(state, locale),
+    ...(crews.length > 0 ? { crews } : {}),
   };
 }
 

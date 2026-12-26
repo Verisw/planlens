@@ -2,9 +2,11 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { askGit } from "./codeHash.js";
 import { findInHistory, listMadeOn } from "./commitHistory.js";
+import { type Crew, listCrews } from "./crews.js";
 import { type Doing, listDoing } from "./doing.js";
 import { getHeadSha } from "./gitInspector.js";
 import { matcherOf } from "./glob.js";
+import { maskKnownSecretsDeep } from "./knownSecrets.js";
 import { isFeatureCode } from "./mapGap.js";
 import { isInside, realFolder } from "./projectRoot.js";
 import type { BlueprintNode } from "./schema.js";
@@ -20,6 +22,8 @@ export interface OtherWork {
   task?: string;
   /** What the owner asked for last in the session that does it. */
   asked?: string;
+  /** The terminal of the agent that leads it, see `Crew`. */
+  crew?: string;
   /** An agent is at it right now. */
   isRunning?: true;
   /** Written in the folder of the project itself. All the rest is not here yet. */
@@ -225,12 +229,14 @@ const SLACK_MS = 2 * 60 * 1000;
 /** A session that goes on, but has not written there for that long, is at something else by now. */
 const LEFT_MS = 10 * 60 * 1000;
 
+/** Such a one was sent out for it: as long as it runs, all that it changes is for that. */
+const hasOneTask = ({ isHelper, isOrder }: Doing): boolean => isHelper || isOrder;
+
 /** Whose work it is: who wrote there last, unless somebody has changed it since without a word. */
 function findWorker(item: Item, doing: Doing[]): Doing | undefined {
   const atOf = ({ places }: Doing) => places.get(item.name) ?? 0;
-  // A helper has one task only, so as long as it runs all that changes there is for that.
   const isIts = (one: Doing) =>
-    (one.isHelper && one.isRunning) || atOf(one) >= item.atMs - SLACK_MS;
+    (hasOneTask(one) && one.isRunning) || atOf(one) >= item.atMs - SLACK_MS;
   const [writer] = doing
     .filter((one) => atOf(one) > 0 && isIts(one))
     .sort((a, b) => atOf(b) - atOf(a));
@@ -247,10 +253,13 @@ function nameItems(items: Item[], doing: Doing[]): Set<Doing> {
   for (const item of items) {
     const worker = findWorker(item, doing);
     if (!worker) continue;
-    if (worker.isHelper) item.task = worker.text;
+    if (hasOneTask(worker)) item.task = worker.text;
     else item.asked = worker.text;
+    if (worker.crew) item.crew = worker.crew;
     const wroteMs = worker.places.get(item.name) ?? 0;
-    const isThere = worker.isHelper || wroteMs === 0 || Date.now() - wroteMs < LEFT_MS;
+    // What a script writes for it only shows in the files.
+    const lastMs = worker.sitsAt === item.name ? item.atMs : wroteMs;
+    const isThere = hasOneTask(worker) || wroteMs === 0 || isLately(lastMs, LEFT_MS);
     if (worker.isRunning && isThere) {
       item.isRunning = true;
       placed.add(worker);
@@ -267,16 +276,67 @@ function listUnseen(doing: Doing[], placed: Set<Doing>): Item[] {
   return (
     running
       .filter((one) => !placed.has(one))
-      // What its helpers do says more than what it was asked for.
-      .filter(({ isHelper, session }) => isHelper || !helped.has(session))
-      .map(({ text, isHelper, atMs, sitsAt }) => ({
-        name: sitsAt ?? "",
-        ...(isHelper ? { task: text } : { asked: text }),
+      // What its helpers do says more than what it was asked for, unless that is a task itself.
+      .filter((one) => hasOneTask(one) || !helped.has(one.session))
+      .map((one) => ({
+        name: one.sitsAt ?? "",
+        ...(hasOneTask(one) ? { task: one.text } : { asked: one.text }),
+        ...(one.crew ? { crew: one.crew } : {}),
         isRunning: true,
-        atMs,
+        atMs: one.atMs,
         files: [],
       }))
   );
+}
+
+/**
+ * Says of each agent who leads it and what that one calls its work. The hooks of an agent only know
+ * the words it was sent, and one without hooks says nothing at all.
+ */
+function joinCrews(doing: Doing[], crews: Crew[], worktrees: Worktree[]): Doing[] {
+  // After "/clear" there are several in one terminal, and the latest is the one that sits there.
+  const all = [...doing].sort((a, b) => b.atMs - a.atMs);
+  const sitsIn = (handle: string) =>
+    all.find(({ terminal, isHelper }) => terminal === handle && !isHelper);
+  for (const crew of crews) {
+    const lead = sitsIn(crew.lead);
+    if (lead && !lead.isOrder && lead.text) crew.asked = lead.text;
+    // To lead them is no work of its own: what it was asked for stands above what it has sent out.
+    const isBusy = crew.tasks.some(({ state }) => state === "running" || state === "waiting");
+    if (lead?.places.size === 0 && isBusy) all.splice(all.indexOf(lead), 1);
+  }
+  const tasks = crews
+    .flatMap(({ lead, tasks }) => tasks.map((task) => ({ ...task, crew: lead })))
+    .sort(
+      (a, b) =>
+        Number(b.state === "running") - Number(a.state === "running") || b.at.localeCompare(a.at),
+    );
+  const seen = new Set<string>();
+  for (const { terminal = "", folder, title, state, at, crew } of tasks) {
+    // What was done in the same terminal before is over.
+    if (!terminal || seen.has(terminal)) continue;
+    seen.add(terminal);
+    const isRunning = state === "running";
+    const place = worktrees.find((tree) => realFolder(tree.folder) === folder);
+    const sitsAt = place && nameOf(place);
+    const about = { text: title, isOrder: true, crew, isRunning };
+    const own = sitsIn(terminal);
+    if (!own) {
+      const nobody = { isHelper: false, session: terminal, places: new Map<string, number>() };
+      if (isRunning) all.push({ ...about, ...nobody, terminal, sitsAt, atMs: Date.parse(at) });
+      // Afterwards the owner has asked for something else there.
+    } else if (isRunning || own.isOrder || !own.text) {
+      Object.assign(own, about, { sitsAt: own.sitsAt ?? sitsAt });
+      // Those it has sent out itself work on the same task.
+      for (const helper of all.filter((one) => one.isHelper && one.session === own.session)) {
+        for (const [name, atMs] of helper.places) {
+          own.places.set(name, Math.max(atMs, own.places.get(name) ?? 0));
+        }
+        all.splice(all.indexOf(helper), 1);
+      }
+    }
+  }
+  return all;
 }
 
 const isActive = ({ isRunning, openFiles }: Item): boolean =>
@@ -293,19 +353,23 @@ const nameOf = ({ folder, branch = path.basename(folder) }: Worktree): string =>
 /**
  * What goes on: first what somebody is at right now, the latest first. And which folders in the
  * project belong to other worktrees. Empty without git. `withHere`: also what is done in the folder
- * of the project itself. `mayNote`: what git found out may be kept for next time.
+ * of the project itself, and which agents lead others. `mayNote`: what git found out may be kept for
+ * next time.
  */
 export async function findWork(
   root: string,
   { mayNote = true, withHere = false }: { mayNote?: boolean; withHere?: boolean } = {},
-): Promise<{ work: FoundWork[]; nested: string[] }> {
+): Promise<{ work: FoundWork[]; nested: string[]; crews: Crew[] }> {
   const head = await getHeadSha(root).catch(() => "");
-  if (!head) return { work: [], nested: [] };
-  const [found, { prefix, own, others }] = await Promise.all([
+  if (!head) return { work: [], nested: [], crews: [] };
+  const { prefix, own, others } = await listWorktrees(root);
+  const checkouts = own ? [own, ...others] : others;
+  const [found, written, led] = await Promise.all([
     listCommitted(root, head, mayNote),
-    listWorktrees(root),
+    Promise.all(others.map((worktree) => listWritten(worktree, prefix))),
+    withHere ? listCrews(checkouts.map(({ folder }) => folder)) : [],
   ]);
-  const written = await Promise.all(others.map((worktree) => listWritten(worktree, prefix)));
+  const crews = maskKnownSecretsDeep(root, led);
   for (const [i, now] of written.entries()) {
     if (!now) continue;
     const branch = nameOf(others[i]!);
@@ -318,15 +382,15 @@ export async function findWork(
   }
   const here = withHere && own && (await listWritten(own, prefix));
   if (here) found.push({ name: nameOf(own), isHere: true, openFiles: here.files.length, ...here });
-  const checkouts = own ? [own, ...others] : others;
-  const doing = checkouts.flatMap(({ folder }) => listDoing(path.join(folder, prefix)));
+  const told = checkouts.flatMap(({ folder }) => listDoing(path.join(folder, prefix)));
+  const doing = joinCrews(told, crews, checkouts).filter(({ text }) => text);
   const placed = nameItems(found, doing);
   // Without it the reader is an agent itself, and would find its own work in the list.
   if (withHere) found.push(...listUnseen(doing, placed));
   const work = found
     .sort((a, b) => Number(isActive(b)) - Number(isActive(a)) || b.atMs - a.atMs)
     .map(toFound);
-  return { work, nested: listNested(root, others) };
+  return { work, nested: listNested(root, others), crews };
 }
 
 /** With the parts of the plan that are concerned, the one it belongs to first. */

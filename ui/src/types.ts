@@ -701,6 +701,8 @@ export interface OtherWork {
   task?: string;
   /** What the owner asked for last in the session that does it. */
   asked?: string;
+  /** The terminal of the agent that leads it: `lead` of one of the crews. */
+  crew?: string;
   /** An agent is at it right now. */
   isRunning?: true;
   /** Written in the folder of the project itself. All the rest is not here yet. */
@@ -714,6 +716,20 @@ export interface OtherWork {
   openFiles?: number;
   /** What it changes. It belongs to the first. */
   nodeIds: string[];
+}
+
+/** An agent that leads others, and what it has sent out (mirrors src/engine/crews.ts). */
+export interface Crew {
+  lead: string;
+  name: string;
+  /** What the owner said to it last. */
+  asked?: string;
+  tasks: Array<{
+    title: string;
+    state: "waiting" | "running" | "done" | "failed" | "stopped";
+    at: string;
+    result?: string;
+  }>;
 }
 
 /** Where the map is behind the code (mirrors src/engine/mapGap.ts). The last two are ids of parts. */
@@ -739,6 +755,8 @@ export interface WorkbenchSnapshot {
   codeGap?: { reason?: string; files: string[] };
   /** Missing when the server is older than this page. */
   otherWork?: OtherWork[];
+  /** Missing when the service is older than this page. */
+  crews?: Crew[];
   /** Missing when the map shows everything, and without one. */
   mapGap?: MapGap;
   edges: BlueprintEdge[];

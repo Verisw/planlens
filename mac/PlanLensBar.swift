@@ -61,6 +61,8 @@ struct Project: Decodable, Identifiable, Equatable {
   let attentionItems: [Waiting]?
   /// Missing for a project that an older version serves.
   let inWork: [Work]?
+  /// One line for each agent that leads others. Missing when there is none.
+  let crews: [String]?
   /// Its service did not answer in time, or could not read the project. All the rest says nothing then.
   let problem: Problem?
 
@@ -286,15 +288,19 @@ struct ListView: View {
   }
 }
 
-/// Who is at what right now, and how much is only waiting to be merged.
+/// Which agent leads others, who is at what right now, and how much is only waiting to be merged.
 struct WorkRows: View {
   let work: [Work]
+  let crews: [String]
   private let limit = 3
 
   var body: some View {
     let running = work.filter(\.isRunning)
     let waiting = work.count - running.count
     VStack(alignment: .leading, spacing: 5) {
+      ForEach(Array(crews.enumerated()), id: \.offset) { _, crew in
+        Text(crew).font(.callout).lineLimit(2)
+      }
       ForEach(Array(running.prefix(limit).enumerated()), id: \.offset) { _, item in
         HStack(alignment: .firstTextBaseline, spacing: 7) {
           Circle().fill(.blue).frame(width: 6, height: 6).alignmentGuide(.firstTextBaseline) {
@@ -316,7 +322,7 @@ struct WorkRows: View {
         Text(more.joined(separator: say("，", ", "))).font(.caption).foregroundStyle(.secondary)
       }
     }
-    .padding(.top, work.isEmpty ? 0 : 4)
+    .padding(.top, work.isEmpty && crews.isEmpty ? 0 : 4)
   }
 }
 
@@ -336,7 +342,7 @@ struct Row: View {
             _, item in
             Text("· \(item.title)").font(.callout).lineLimit(1)
           }
-          WorkRows(work: project.inWork ?? [])
+          WorkRows(work: project.inWork ?? [], crews: project.crews ?? [])
         }
         Spacer(minLength: 8)
         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)

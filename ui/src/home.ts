@@ -98,7 +98,7 @@ export const listCardIds = (snapshot: WorkbenchSnapshot): Set<string> =>
 // --- The sentence at the top ---
 
 export { describeStanding, isBrokenNow } from "../../src/engine/standing.js";
-export { nameWork } from "../../src/engine/workName.js";
+export { countCrew, nameCrew, nameWork } from "../../src/engine/workName.js";
 
 // --- What the owner has to do ---
 

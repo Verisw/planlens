@@ -4,11 +4,10 @@
  * something may have been forgotten; whether it is a rule is for the agent and the owner to say.
  */
 
+import { readForeignPrompt } from "./foreignPrompt.js";
+
 const MAX_SENTENCES = 5;
 const MAX_CHARS = 200;
-
-/** Instructions PlanLens wrote itself, handed to the agent as if someone had typed them. */
-const OWN_PROMPT_RE = /^\s*# PlanLens /;
 
 /** Code, quotes and pasted blocks are material, not something the owner says. */
 const MATERIAL_RES = [
@@ -67,9 +66,9 @@ export const splitSentences = (text: string): string[] =>
 /** Nobody types more than that. What is longer holds a paste, with the owner's words around it. */
 const MAX_TYPED = 20_000;
 
-/** What the owner typed, without what was pasted. Empty for what PlanLens or the terminal wrote. */
+/** What the owner typed, without what was pasted. Empty for what a program or another agent wrote. */
 export function typedWords(prompt: string): string {
-  if (OWN_PROMPT_RE.test(prompt)) return "";
+  if (readForeignPrompt(prompt)) return "";
   const half = MAX_TYPED / 2;
   const said =
     prompt.length > MAX_TYPED ? `${prompt.slice(0, half)}\n${prompt.slice(-half)}` : prompt;

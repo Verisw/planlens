@@ -193,6 +193,6 @@ it("says nothing without git", async () => {
   const { mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const folder = mkdtempSync(path.join(tmpdir(), "planlens-nogit-"));
-  expect(await findWork(folder)).toEqual({ work: [], nested: [] });
+  expect(await findWork(folder)).toEqual({ work: [], nested: [], crews: [] });
   rmSync(folder, { recursive: true, force: true });
 });

@@ -110,6 +110,7 @@ export async function runOrcaJson(
     const { stdout, stderr } = await execFileAsync(bin, args, {
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
+      env: ownerEnv(),
     });
     const raw = (stdout || stderr || "").trim();
     if (!raw) {

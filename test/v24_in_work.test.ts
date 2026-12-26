@@ -147,6 +147,28 @@ describe("what the page knows about somebody at work", () => {
     expect(here).not.toHaveProperty("task");
   });
 
+  it("is there once, also when a script goes on writing for the agent", async () => {
+    ask("登录那边老是超时，修一下");
+    edit(path.join(project.dir, "src/login/index.ts"));
+    const look = { tool_name: "Bash", tool_input: { command: "node gen.mjs" }, tool_use_id: "g" };
+    hook("post-tool", "PostToolUse", { ...look, tool_response: { stdout: "" } });
+    // It wrote there itself an hour ago. Since then only its script does.
+    const folder = path.join(project.dir, SESSIONS_FOLDER);
+    const hourAgo = new Date(Date.now() - 60 * 60_000);
+    for (const entry of readdirSync(folder, { recursive: true, withFileTypes: true })) {
+      const file = path.join(entry.parentPath, entry.name);
+      if (entry.name.startsWith("at-")) utimesSync(file, hourAgo, hourAgo);
+    }
+    writeFileSync(path.join(project.dir, "src/login/made.ts"), "export const v = 1;\n");
+    const [here, ...others] = await list();
+    expect(others).toEqual([]);
+    expect(here).toMatchObject({
+      asked: "登录那边老是超时，修一下",
+      isRunning: true,
+      openFiles: 2,
+    });
+  });
+
   it("does not become somebody's by a look at it", async () => {
     const folder = branchOff("feat/export");
     writeFileSync(path.join(folder, "src/login/index.ts"), "export const v = 2;\n");
@@ -264,11 +286,10 @@ it("is in the list of all projects by name, part and time", () => {
 it("can be seen in the demo, in both languages", () => {
   const known = new Set(createDemoSnapshot().nodes.map(({ id }) => id));
   const [zh, en] = [createDemoWork("zh"), createDemoWork("en")];
-  expect(zh.flatMap(({ nodeIds }) => nodeIds).filter((id) => !known.has(id))).toEqual([]);
-  const said = (work: OtherWork[]) =>
-    work.flatMap(({ task = "", title = "", earlier = [] }) => [task, title, ...earlier]).join("");
-  expect(said(zh)).toMatch(/\p{Script=Han}/u);
-  expect(said(en)).not.toMatch(/\p{Script=Han}/u);
+  const parts = zh.otherWork.flatMap(({ nodeIds }) => nodeIds);
+  expect(parts.filter((id) => !known.has(id))).toEqual([]);
+  expect(JSON.stringify(zh)).toMatch(/\p{Script=Han}/u);
+  expect(JSON.stringify(en)).not.toMatch(/\p{Script=Han}/u);
 });
 
 it("finds what was typed around a huge paste without delay", () => {

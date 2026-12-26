@@ -883,6 +883,11 @@ export interface Messages {
   workAlsoChip: string;
   workMore: string;
   workHomeless: string;
+  crewAsked: string;
+  crewDone: string;
+  crewFailed: string;
+  crewStopped: string;
+  crewWaiting: string;
   gapFiles: string;
   gapGone: string;
   gapChanged: string;
@@ -1800,6 +1805,11 @@ export const MESSAGES: Record<Locale, Messages> = {
     workAlsoChip: "also changed by others {ago}",
     workMore: "{n} more",
     workHomeless: "Also in work, on no part of the map: {names}",
+    crewAsked: "You said: {text}",
+    crewDone: "Done",
+    crewFailed: "Failed",
+    crewStopped: "Stopped halfway, without an answer",
+    crewWaiting: "Not sent out yet",
     gapFiles: "New code that is not on the map: {names}",
     gapGone: "Code no longer where it was: {names}",
     gapChanged: "Changed a lot since, so the text may be wrong: {names}",
@@ -2684,6 +2694,11 @@ export const MESSAGES: Record<Locale, Messages> = {
     workAlsoChip: "连带改到 · {ago}",
     workMore: "还有 {n} 件",
     workHomeless: "另外在做，没动到图上哪一块：{names}",
+    crewAsked: "你说的：{text}",
+    crewDone: "做完了",
+    crewFailed: "没做成",
+    crewStopped: "中途停了，没有交代结果",
+    crewWaiting: "还没派出去",
     gapFiles: "图上还没有的新代码：{names}",
     gapGone: "代码已经不在原来的地方：{names}",
     gapChanged: "改了很多，说明可能过时：{names}",

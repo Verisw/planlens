@@ -229,13 +229,23 @@ describe("installing the hooks", () => {
   });
 
   it("writes only to the home folder with --global", () => {
-    install("--target", "all", "--global");
+    // A command on the PATH is for files that others get as well.
+    const bin = path.join(home, "bin");
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, "planlens"), "");
+    const env = { PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+    project.cli(["hook", "install", "--target", "all", "--global"], { env });
     expect(project.git("status", "--porcelain", "-uall")).toBe("");
     for (const file of Object.values(PROJECT_FILES)) {
       expect(existsSync(path.join(project.dir, file))).toBe(false);
     }
     const claude = readFileSync(path.join(home, ".claude/settings.json"), "utf8");
     expect(claude).toContain("--global");
+    for (const file of [".codex/hooks.json", ".gemini/config/hooks.json", ".cursor/hooks.json"]) {
+      const text = readFileSync(path.join(home, file), "utf8");
+      expect(text, file).toContain("dist/cli.js");
+      expect(text, file).not.toContain('"planlens hook');
+    }
     expect(listHookInstalls(project.dir).map((item) => [item.terminal, item.installed])).toEqual(
       TERMINALS.map((terminal) => [terminal, "global"]),
     );

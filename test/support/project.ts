@@ -68,6 +68,7 @@ export function createProject(nodes: object[] = []): TestProject {
       );
       return { stdout: result.stdout, stderr: result.stderr, status: result.status ?? -1 };
     },
-    remove: () => rmSync(dir, { recursive: true, force: true }),
+    // What a hook has started in the background may still be writing there.
+    remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
   };
 }

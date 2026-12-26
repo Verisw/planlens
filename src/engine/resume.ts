@@ -31,7 +31,7 @@ import { isInForce, type Rule } from "./rules.js";
 import { renderRules } from "./ruleText.js";
 import { type RequirementRequest, readRequestsFile } from "./runners.js";
 import type { Blueprint, EvidenceRun } from "./schema.js";
-import { explainCommands, recordHints, recordHintsFor } from "./selfCommand.js";
+import { explainCommands, projectCommand, recordHints, recordHintsFor } from "./selfCommand.js";
 import { loadBlueprintFromDisk, loadEvidenceFromDisk, loadWorkspaceSnapshot } from "./workspace.js";
 
 type Locale = "zh" | "en";
@@ -52,6 +52,8 @@ export interface ResumeBrief {
   headSha?: string;
   /** Without what the project had before the plan. `done` includes what the owner accepted. */
   progress: { accepted: number; done: number; total: number };
+  /** Nobody has planned anything here or mapped what there is. That says nothing about the project. */
+  isUnrecorded?: true;
   nextStep: { nodeId?: string; text: string };
   /** Those in force. */
   rules: Rule[];
@@ -165,12 +167,12 @@ function describeEntry({ event }: JournalEntry, locale: Locale): string {
 
 /**
  * `drawn`: what only the map calls still to be built. Nobody has asked for that yet.
- * `isOpenElsewhere`: something is that is planned in another worktree. It is not the next step here.
+ * `borrowed`: what is planned in another worktree. It is not the next step here.
  */
 function pickNextStep(
   nodes: ReconciledNode[],
   broken: BrokenItem[],
-  { drawn, isOpenElsewhere }: { drawn: ReadonlySet<string>; isOpenElsewhere: boolean },
+  { drawn, borrowed }: { drawn: ReadonlySet<string>; borrowed?: BorrowedPlan },
   locale: Locale,
 ): ResumeBrief["nextStep"] {
   const zh = locale === "zh";
@@ -191,7 +193,14 @@ function pickNextStep(
     );
     if (node) return { nodeId: node.id, text: `${node.title} (${safeId(node.id)})${label}` };
   }
-  const isOpen = isOpenElsewhere || nodes.some((node) => !isFinished(node));
+  if (nodes.length + (borrowed?.nodes.length ?? 0) === 0) {
+    return {
+      text: zh
+        ? "没有记着要做的事，等负责人提需求。"
+        : "Nothing is noted here that is to be done; wait for the owner.",
+    };
+  }
+  const isOpen = (borrowed?.open.length ?? 0) > 0 || nodes.some((node) => !isFinished(node));
   return {
     text: zh
       ? `没有${isOpen ? "正在做的" : "未完成的里程碑"}，等负责人提新需求。`
@@ -234,6 +243,7 @@ export function describeOpen(
 /** Adds what is planned in another worktree to what is planned here. */
 function addBorrowed(brief: ResumeBrief, borrowed: BorrowedPlan, zh: boolean): void {
   const { open, progress, folder, branch } = borrowed;
+  delete brief.isUnrecorded;
   brief.progress = {
     accepted: brief.progress.accepted + progress.accepted,
     done: brief.progress.done + progress.done,
@@ -323,6 +333,7 @@ export async function buildResumeBrief(
     brief.goal = snapshot.blueprint.goal ?? "";
     brief.branch = snapshot.git.branch;
     brief.headSha = snapshot.git.headSha;
+    if (snapshot.nodes.length === 0) brief.isUnrecorded = true;
     const planned = snapshot.nodes.filter(({ humanState }) => humanState !== "existing");
     brief.progress = {
       accepted: planned.filter(({ humanState }) => humanState === "human_accepted").length,
@@ -335,13 +346,14 @@ export async function buildResumeBrief(
           ? "项目的计划和图在另一个工作区里，没读出来，做到哪了可能没列全"
           : "The plan and the map are in another worktree and could not be read, so what is built and what is open may be incomplete here";
         brief.warnings.push(`${what}${zh ? "：" : ": "}${errorText(err)}`);
+        // There is a record. It is only that nobody can read it.
+        delete brief.isUnrecorded;
         return undefined;
       });
     }
     const drawn = new Set(
       plan.nodes.filter(({ existing }) => existing === false).map(({ id }) => id),
     );
-    const isOpenElsewhere = borrowed !== undefined && borrowed.open.length > 0;
     const gap = await findMapGap(cwd, snapshot.blueprint, snapshot.git.headSha);
     if (gap) brief.mapGap = nameGap(gap, snapshot.nodes);
     const lost = (snapshot.lostVerdicts ?? []).map((item) => describeLostVerdict(item, zh));
@@ -359,7 +371,7 @@ export async function buildResumeBrief(
               ? "负责人打回或驳回过的内容已不在计划里，先放回计划并处理。"
               : "Work the owner sent back or rejected is missing from the plan; put it back and deal with it first.",
           }
-        : pickNextStep(snapshot.nodes, broken, { drawn, isOpenElsewhere }, locale);
+        : pickNextStep(snapshot.nodes, broken, { drawn, borrowed }, locale);
     for (const node of snapshot.nodes) {
       if (!isFinished(node)) {
         const isAsDrawn = node.humanState === "waiting" || node.humanState === "unfinished";
@@ -758,6 +770,20 @@ function fitAroundRules(
   return [rules, ...fitSections(sections, maxChars - rules.length - 2, locale)].filter(Boolean);
 }
 
+/** For a project that PlanLens has only just met: to an agent, silence would sound like all is done. */
+function describeUnrecorded(root: string, locale: Locale): string[] {
+  const command = projectCommand("map", root, locale);
+  return locale === "zh"
+    ? [
+        "进度：还没有记录，没有计划，也没画过功能图。做好了哪些、还差哪些，要看代码和提交记录。",
+        `负责人想看清有哪些功能、做到哪了时，可以画一张功能图，以后每次开工都会带上：运行 \`${command}\` 看怎么画。`,
+      ]
+    : [
+        "Progress: not recorded. There is no plan and no map, so what is built and what is missing only the code and the commits can tell.",
+        `When the owner wants to see what there is and how far it is, offer to draw a map, which every later session is given: \`${command}\` prints how.`,
+      ];
+}
+
 /** `request`: the task the session was started for; it replaces the project's own next step. */
 export function renderResume(
   brief: ResumeBrief,
@@ -787,9 +813,13 @@ export function renderResume(
           `${zh ? "分支：" : "Branch: "}${q(brief.branch)}${brief.headSha ? ` @ ${brief.headSha.slice(0, 7)}` : ""}`,
         ]
       : []),
-    zh
-      ? `进度：${total} 个里程碑，做完 ${done} 个，其中负责人验收过 ${accepted} 个`
-      : `Progress: ${done} of ${total} milestones done, ${accepted} of them accepted by the owner`,
+    ...(brief.isUnrecorded
+      ? describeUnrecorded(brief.root, locale)
+      : [
+          zh
+            ? `进度：${total} 个里程碑，做完 ${done} 个，其中负责人验收过 ${accepted} 个`
+            : `Progress: ${done} of ${total} milestones done, ${accepted} of them accepted by the owner`,
+        ]),
     ...task,
   ].join("\n");
   const { warnings, broken, choices, openNodes, other, map, pending, failed, repeated, recent } =

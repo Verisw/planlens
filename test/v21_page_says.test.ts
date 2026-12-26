@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { createDemoWork } from "../src/engine/demoData.js";
 import { reconcileState } from "../src/engine/reconciler.js";
 import { hashStatement } from "../src/engine/schema.js";
 import { BlueprintGraph } from "../ui/src/components/BlueprintGraph.js";
@@ -27,7 +28,11 @@ const textOf = (html: string): string => html.replace(/<[^>]+>/g, " ").replace(/
 describe("the home page", () => {
   const show = (
     nodes: ReconciledNode[],
-    facts: { now?: AttentionItem[]; live?: object; cards?: object } = {},
+    facts: {
+      now?: AttentionItem[];
+      live?: object;
+      cards?: object;
+    } & Partial<WorkbenchSnapshot> = {},
     props: Partial<HomeViewProps> = {},
   ): string => {
     const { now = [], ...state } = facts;
@@ -71,6 +76,32 @@ describe("the home page", () => {
       ...{ runner: "Codex", reason: "Error: not logged in" },
     };
     expect(offers({ now: [undone] })).toEqual(["重新派一次", "知道了"]);
+  });
+
+  it("puts what an agent has sent out below that agent, each once", () => {
+    const { otherWork, crews } = createDemoWork("zh");
+    const own = { name: "main", asked: "把字改大", isHere: true, openFiles: 1, nodeIds: [] };
+    const work = [...otherWork, { ...own, at: new Date().toISOString() }];
+    const text = textOf(show([milestone("pay")], { otherWork: work, crews }));
+    const [crew = "", mine = "", waiting = ""] = text
+      .slice(text.indexOf("Claude Code 派的活"))
+      .split(/(?= 正在做 1 )|(?= 已提交，等合进来 1 )/);
+    expect(crew).toContain("Claude Code 派的活 3 1 件在做，1 件还没派出去，1 件做完");
+    expect(crew).toContain("你说的：重复扣款和超时这两件，今晚做完");
+    expect(crew).toMatch(
+      /修同一笔订单会扣两次款.*给退款也补上编号 还没派出去.*超时后取消请求 做完了/,
+    );
+    expect(crew).toContain("做完了 · 4 秒没回应就取消，已提交，等合进来");
+    expect(mine).toContain("你说的：把字改大");
+    expect(mine).not.toContain("修同一笔订单会扣两次款");
+    expect(waiting).toContain("超时后取消请求");
+    // Nobody leads there, and an older service does not know of it.
+    for (const none of [{ otherWork: work, crews: [] }, { otherWork: work }]) {
+      const all = textOf(show([milestone("pay")], none));
+      expect(all).not.toContain("派的活");
+      expect(all).toContain("正在做 2");
+      expect(all).toContain("修同一笔订单会扣两次款");
+    }
   });
 });
 

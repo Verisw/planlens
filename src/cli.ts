@@ -611,11 +611,6 @@ async function runOpen(params: {
   locale: "zh" | "en";
 }): Promise<number> {
   const zh = params.locale === "zh";
-  const ignoreBrokenPipe = (err: NodeJS.ErrnoException) => {
-    if (err?.code === "EPIPE") return;
-  };
-  process.stdout.on("error", ignoreBrokenPipe);
-  process.stderr.on("error", ignoreBrokenPipe);
   const safeLog = (msg: string) => {
     try {
       console.log(msg);
@@ -2579,6 +2574,13 @@ async function main(): Promise<number> {
     default:
       throw new Error(`Unknown command: "${command}". Run "planlens --help" for usage.`);
   }
+}
+
+// `planlens resume | head` stops reading early, and a terminal can be closed. The work still goes on.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", ({ code }: NodeJS.ErrnoException) => {
+    if (code !== "EPIPE" && code !== "EIO") process.exitCode = 1;
+  });
 }
 
 main()

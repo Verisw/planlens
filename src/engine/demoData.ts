@@ -1,6 +1,7 @@
 /* planlens-ignore-file */
 import { listAttention } from "./attention.js";
 import { viewCards } from "./cards.js";
+import type { Crew } from "./crews.js";
 import type { ExampleView } from "./exampleViews.js";
 import type { GitSnapshot } from "./gitInspector.js";
 import type { HonestyFinding } from "./honestyScanner.js";
@@ -413,27 +414,60 @@ function complete(snapshot: WorkbenchSnapshot): ProjectSnapshot {
   return { ...snapshot, attention: listAttention(known), cards: viewCards(known, []) };
 }
 
-/** What goes on in the demo, as if two agents were at it. */
-export function createDemoWork(locale: "zh" | "en"): OtherWork[] {
+/** What goes on in the demo: the owner has told one agent what they want, and that leads others. */
+export function createDemoWork(locale: "zh" | "en"): { otherWork: OtherWork[]; crews: Crew[] } {
   const say = (zh: string, en: string) => (locale === "zh" ? zh : en);
   const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
-  return [
-    {
-      name: "fix/double-charge",
-      task: say("修同一笔订单会扣两次款", "Stop charging the same order twice"),
-      isRunning: true,
-      openFiles: 2,
-      at: minutesAgo(1),
-      nodeIds: ["idempotency-store", "checkout-controller"],
-    },
-    {
-      name: "feat/gateway-timeout",
-      title: say("超时后取消请求", "Cancel a request that takes too long"),
-      earlier: [say("给每次扣款加上编号", "Give every charge a key")],
-      at: minutesAgo(26),
-      nodeIds: ["gateway-client"],
-    },
-  ];
+  const charge = say("修同一笔订单会扣两次款", "Stop charging the same order twice");
+  const timeout = say("超时后取消请求", "Cancel a request that takes too long");
+  const lead = "demo";
+  return {
+    otherWork: [
+      {
+        name: "fix/double-charge",
+        task: charge,
+        crew: lead,
+        isRunning: true,
+        openFiles: 2,
+        at: minutesAgo(1),
+        nodeIds: ["idempotency-store", "checkout-controller"],
+      },
+      {
+        name: "feat/gateway-timeout",
+        title: timeout,
+        earlier: [say("给每次扣款加上编号", "Give every charge a key")],
+        at: minutesAgo(26),
+        nodeIds: ["gateway-client"],
+      },
+    ],
+    crews: [
+      {
+        lead,
+        name: "Claude Code",
+        asked: say(
+          "重复扣款和超时这两件，今晚做完",
+          "Get the double charge and the timeout done tonight",
+        ),
+        tasks: [
+          { title: charge, state: "running", at: minutesAgo(40) },
+          {
+            title: say("给退款也补上编号", "Give every refund a key as well"),
+            state: "waiting",
+            at: minutesAgo(12),
+          },
+          {
+            title: timeout,
+            state: "done",
+            at: minutesAgo(26),
+            result: say(
+              "4 秒没回应就取消，已提交，等合进来",
+              "Cancelled after 4 seconds; committed, waiting to be merged",
+            ),
+          },
+        ],
+      },
+    ],
+  };
 }
 
 export function createDemoSnapshot(): ProjectSnapshot {

@@ -32,7 +32,7 @@ import { ExampleCard } from "./ExampleCard";
 import { FoldRow, FoldSection, Rows, Section } from "./HomeParts";
 import { SMALL_BUTTON, TONE } from "./JournalPanel";
 import { MilestoneCard, ModuleCards } from "./ModuleCards";
-import { MapGapNote, WorkList } from "./OtherWork";
+import { CrewSection, MapGapNote, WorkList } from "./OtherWork";
 import { PlanOffer } from "./PlanOffer";
 import {
   AddDeadEnd,
@@ -406,8 +406,11 @@ export const HomeView: React.FC<HomeViewProps> = (props) => {
   const { existing } = groups;
   // When it was asked for in vain, the list at the top holds the same.
   const isInList = now.some((item) => item.kind === "task" && item.isPlan);
-  const { otherWork = [], mapGap } = snapshot;
-  const running = otherWork.filter(isInWork);
+  const { otherWork = [], crews = [], mapGap } = snapshot;
+  const led = new Map(
+    crews.map(({ lead }) => [lead, otherWork.filter(({ crew }) => crew === lead)]),
+  );
+  const running = otherWork.filter((item) => isInWork(item) && !led.has(item.crew ?? ""));
   const unmerged = otherWork.filter((item) => !isInWork(item));
   const canAsk = canWrite && !isInList;
   const offer = (canAsk || mapGap) && (
@@ -538,6 +541,15 @@ export const HomeView: React.FC<HomeViewProps> = (props) => {
             </section>
           )}
 
+          {crews.map((crew) => (
+            <CrewSection
+              key={crew.lead}
+              crew={crew}
+              work={(led.get(crew.lead) ?? []).filter(isInWork)}
+              nodes={nodes}
+              locale={locale}
+            />
+          ))}
           {running.length > 0 && (
             <Section title={t.workTitle} count={running.length}>
               <WorkList work={running} nodes={nodes} locale={locale} />

@@ -198,6 +198,26 @@ describe("what an agent learns about the project when it begins", () => {
     });
   });
 
+  it("is that nobody has recorded anything, where PlanLens has only just been set up", async () => {
+    const drawn = project.json(PLAN);
+    project.write(PLAN, { version: "1", title: "小店", nodes: [], edges: [] });
+    const folder = path.join(project.dir, ".worktrees/other");
+    project.git("worktree", "add", "-q", "-b", "feat/other", folder);
+    for (const root of [project.dir, folder]) {
+      const text = await learn(root);
+      expect(text).toMatch(
+        /\n进度：还没有记录[^\n]*要看代码和提交记录。\n负责人想看清[^\n]* map --project "/,
+      );
+      expect(text).toContain("\n下一步：没有记着要做的事");
+      expect(text).not.toMatch(/0 个里程碑|没有未完成/);
+      const english = await learn(root, "en");
+      expect(english).toMatch(/\nProgress: not recorded\.[^\n]*\n[^\n]*draw a map/);
+      expect(english).not.toMatch(/0 of 0|No open milestones/);
+    }
+    project.write(PLAN, drawn as object);
+    for (const root of [project.dir, folder]) expect(await learn(root)).not.toContain("还没有记录");
+  });
+
   it("is no more than the names where nobody can compare it", async () => {
     rmSync(path.join(project.dir, ".git"), { recursive: true });
     const text = await learn();

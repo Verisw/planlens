@@ -36,6 +36,7 @@ export default defineConfig({
       // need Orca point this at their own stand-in executable.
       ORCA_CLI_COMMAND: path.resolve(pkgRoot, "test", "no-orca-in-tests"),
       // Nor does it matter in which AI session somebody runs them.
+      CLAUDE_CODE_ENTRYPOINT: "",
       CLAUDE_PROJECT_DIR: "",
       GEMINI_PROJECT_DIR: "",
       ORCA_TERMINAL_HANDLE: "",

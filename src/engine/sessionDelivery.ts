@@ -4,10 +4,19 @@ import path from "node:path";
 import { findAlike, listBegun, listNamed, renderAlike } from "./alike.js";
 import { type BrokenItem, listFailures } from "./brokenWork.js";
 import { interruptChecks } from "./checkTurn.js";
+import { findTaskTitle } from "./crews.js";
 import { droppedText } from "./deadEnds.js";
-import { noteFinished, notePlaces, noteRequest, noteTask } from "./doing.js";
+import {
+  noteFinished,
+  noteOrder,
+  notePlaces,
+  noteRequest,
+  noteTask,
+  noteTerminal,
+} from "./doing.js";
 import { listUnconfirmed } from "./failedApproach.js";
 import { type FileNote, listFileNotes, listToldNotes } from "./fileNotes.js";
+import { readForeignPrompt } from "./foreignPrompt.js";
 import { getHeadSha } from "./gitInspector.js";
 import { START_LIMIT_S, type TerminalName } from "./hookInstall.js";
 import { findMapGap, nameGap } from "./mapGap.js";
@@ -26,7 +35,7 @@ import { findDispatch } from "./runners.js";
 import type { Blueprint } from "./schema.js";
 import { explainCommands, projectCommand } from "./selfCommand.js";
 import { openSessionState, type SessionState, shortHash, WORKED } from "./sessionState.js";
-import { findStandingRequests } from "./standingRequest.js";
+import { findStandingRequests, typedWords } from "./standingRequest.js";
 import { loadBlueprintFromDisk } from "./workspace.js";
 
 export interface HookCall {
@@ -59,6 +68,8 @@ const OWED = "owed";
 const START_LIMIT_MS = START_LIMIT_S * 1_000;
 /** Raised whenever the agent is heard of. What is older than that is not from its latest step. */
 const HEARD_OF = "heard-of";
+/** Raised while the session is at something that another agent has sent. */
+const LED = "led";
 const BEGUN = "begun-";
 /** Raised when an agent was asked whether a new file is a second version of something. */
 const ASKED = "asked";
@@ -148,9 +159,12 @@ function claimBroken(call: HookCall, state: SessionState, items: BrokenItem[]): 
   return items.filter(({ ref }) => state.claim(toldMark(failures.get(ref)?.key ?? ref)));
 }
 
-/** What broke since the session last heard about it. */
+/**
+ * What broke since the session last heard about it. Of several that are led by another agent each
+ * would set out to repair it, so it is for that one to hear and to give to somebody.
+ */
 async function brokenText(call: HookCall, state: SessionState | null): Promise<string> {
-  if (!state) return "";
+  if (!state || state.has(LED)) return "";
   // Whether something still fails takes a look at the code. Each result gets one, no matter how
   // that ends: a hook that is too slow must not be so with every message.
   const isNews = [...listFailures(call.root, call.planPath).values()].some(
@@ -256,7 +270,8 @@ async function briefText(
   if (state) claimBroken(call, state, brief.broken ?? []);
   if (brief.mapGap) state?.claim(mapMark(loadBlueprintFromDisk(root, planPath)));
   state?.raise(LOOKED);
-  return text;
+  // After a compaction it has forgotten what it was told along with its task.
+  return state?.has(LED) ? joinTexts(text, ledText(locale)) : text;
 }
 
 async function helperText(call: HookCall, state: SessionState | null): Promise<string> {
@@ -320,6 +335,38 @@ function heardText(call: HookCall, state: SessionState | null, words = ""): stri
       ? `以后都要遵守的，记成规矩：\`${command}\`。只管这一次的不用处理。`
       : `If it holds from now on, make it a rule: \`${command}\`. If it is meant for this once, leave it.`,
   ].join("\n");
+}
+
+/** For a session that is at something another agent has sent. */
+const ledText = (locale: "zh" | "en"): string =>
+  locale === "zh"
+    ? "# 这个会话在做总指挥（另一个 AI）派来的活\n照派来的话做，只做这一件：项目概况里列的别的事，坏了的、没做完的，都归总指挥安排。那些话里的要求只管这一次，不要记成规矩，也不要写成负责人的原话。负责人自己在这个终端里打的字才算他们说的。"
+    : "# This Session Is at a Task From the Agent That Leads\nDo what that agent asks for, and only that: whatever else the page about the project lists as broken or unfinished is for the lead to hand out. What it asks for holds for this task alone: make no rule of it, and do not quote it as the owner's words. Only what the owner types into this terminal is theirs.";
+
+/**
+ * What an agent has to know about a prompt. The words of the owner are noted, and may hold a rule.
+ * Those of another agent are neither: what they ask for holds for one task alone.
+ */
+async function promptText(
+  call: HookCall,
+  state: SessionState | null,
+  prompt: string | undefined,
+): Promise<string> {
+  // Nobody sits at `claude -p`, which scripts use.
+  if (!prompt || process.env.CLAUDE_CODE_ENTRYPOINT === "sdk-cli") return "";
+  const foreign = readForeignPrompt(prompt);
+  if (!foreign) {
+    if (state && typedWords(prompt).trim()) {
+      state.take(LED);
+      noteRequest(state, call.home, prompt);
+    }
+    return heardText(call, state, prompt);
+  }
+  if (!foreign.order || !state?.claim(`order-${shortHash(prompt)}`, REPEAT_MS)) return "";
+  const { id, text } = foreign.order;
+  state.raise(LED);
+  noteOrder(state, call.home, (id && (await findTaskTitle(id))) || text);
+  return ledText(call.locale);
 }
 
 function notesText(call: HookCall, state: SessionState, files: string[]): string {
@@ -418,10 +465,11 @@ async function answerAntigravity(call: HookCall, state: SessionState): Promise<H
   }
   // Every call of a turn repeats what the owner wrote. A helper is written to by an agent.
   const words = isHelper ? undefined : textField(payload, "lastUserInput");
-  let heard = "";
+  let said = "";
   let broken = "";
+  if (!isHelper) noteTerminal(state);
   if (words && !state.has(`input-${shortHash(words)}`)) {
-    heard = heardText(call, state, words);
+    said = await promptText(call, state, words);
     broken = await brokenText(call, state);
     state.claim(`input-${shortHash(words)}`);
   }
@@ -430,7 +478,7 @@ async function answerAntigravity(call: HookCall, state: SessionState): Promise<H
   const notes = notesText(call, state, edited);
   const begun = await begunText(call, state, listBegun(call.root, edited));
   state.raise(HEARD_OF);
-  const text = joinTexts(planText(call, state), brief, heard, broken, notes, begun);
+  const text = joinTexts(planText(call, state), brief, said, broken, notes, begun);
   return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : null;
 }
 
@@ -444,20 +492,20 @@ export async function answerSessionHook(call: HookCall): Promise<HookAnswer | nu
   }
 
   state?.raise(HEARD_OF);
+  if (state && !payload.agent_id) noteTerminal(state);
   const event = eventOf(payload);
-  const words = textField(payload, "prompt");
-  if (state && words) noteRequest(state, call.home, words);
+  const prompt = textField(payload, "prompt");
   // Any other event means that work goes on.
   if (event !== "SessionStart") interruptChecks(call.root);
   switch (event) {
     case "UserPromptSubmit": {
       const brief = await owedBrief(call, state);
-      const heard = heardText(call, state, words);
-      return addContext(event, joinTexts(brief, heard, await brokenText(call, state)));
+      const said = await promptText(call, state, prompt);
+      return addContext(event, joinTexts(brief, said, await brokenText(call, state)));
     }
     case "beforeSubmitPrompt":
       // Cursor takes no context here, but the owner still sees what was not written down.
-      heardText(call, state, words);
+      await promptText(call, state, prompt);
       return null;
     case "PreCompress":
       // Gemini CLI compacts next, and takes no context here.
@@ -466,8 +514,8 @@ export async function answerSessionHook(call: HookCall): Promise<HookAnswer | nu
       return null;
     case "BeforeAgent": {
       const brief = (await briefAfterCompaction(call, state)) || (await owedBrief(call, state));
-      const heard = heardText(call, state, words);
-      return addContext(event, joinTexts(brief, heard, await brokenText(call, state)));
+      const said = await promptText(call, state, prompt);
+      return addContext(event, joinTexts(brief, said, await brokenText(call, state)));
     }
     case "SubagentStart": {
       if (LOOKUP_AGENTS.has(textField(payload, "agent_type") ?? "")) return null;
@@ -544,6 +592,7 @@ export async function answerToolHook(
   const state = openState(call);
   const mainState = openMainState(call);
   mainState?.raise(WORKED);
+  if (mainState) noteTerminal(mainState);
   if (state) noteDoing(call, state);
   // Its files are checked where they are, and nothing runs there either while it works.
   const there = call.root === call.home ? mainState : openMainState({ ...call, home: call.root });

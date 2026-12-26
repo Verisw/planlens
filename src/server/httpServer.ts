@@ -29,6 +29,7 @@ import {
   validateProjectContextConfig,
   writeIterationArchive,
 } from "../engine/contextManager.js";
+import type { Crew } from "../engine/crews.js";
 import {
   commitLocalDelivery,
   describeUnsettled,
@@ -1059,23 +1060,23 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
 
   /** Worktrees inside of this folder, whose files are no part of the project. */
   let nested: string[] = [];
-  const listOtherWork = async (): Promise<FoundWork[]> => {
-    if (demo) return [];
+  const listOtherWork = async (): Promise<{ work: FoundWork[]; crews: Crew[] }> => {
+    if (demo) return { work: [], crews: [] };
     try {
       const found = await findWork(cwd, { mayNote: !readonly, withHere: true });
       nested = found.nested;
-      return found.work;
+      return found;
     } catch {
       // The page is of use without it.
-      return [];
+      return { work: [], crews: [] };
     }
   };
   /** What every open page has heard of it. */
   let toldWork = "";
   const elsewhereTimer = setInterval(() => {
     if (closed || sseClients.size === 0) return;
-    void listOtherWork().then((work) => {
-      const now = JSON.stringify(work);
+    void listOtherWork().then(({ work, crews }) => {
+      const now = JSON.stringify([work, crews]);
       if (now !== toldWork) broadcastUpdate({ reason: "other_work" });
       toldWork = now;
     });
@@ -1907,11 +1908,14 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
     }
 
     if (method === "GET" && pathname === "/api/state") {
-      const [snapshot, work] = await Promise.all([getCurrentState(lang), listOtherWork()]);
+      const [snapshot, { work, crews }] = await Promise.all([
+        getCurrentState(lang),
+        listOtherWork(),
+      ]);
       const { nodes, blueprint, git } = snapshot;
       sendJson(res, 200, {
         ...snapshot,
-        otherWork: demo ? createDemoWork(lang) : placeWork(work, nodes),
+        ...(demo ? createDemoWork(lang) : { otherWork: placeWork(work, nodes), crews }),
         mapGap: demo ? undefined : await findMapGap(cwd, blueprint, git.headSha),
         requests: demo ? [] : loadRequests(cwd),
         workspace: workspaceInfo,
@@ -2414,15 +2418,15 @@ export async function startServer(options: ServerOptions): Promise<PlanlensServe
       const live = { terminalWaiterCount: terminalClients.size };
       if (demo && demoSnapshot) {
         const entry = { workspaceId: "demo", name: "planlens (demo)", cwd, port: boundPort };
-        const state = { ...demoSnapshot, live, otherWork: createDemoWork(lang) };
+        const state = { ...demoSnapshot, live, ...createDemoWork(lang) };
         sendJson(res, 200, { fleet: [describeFleetServer(entry, state, true, lang)] });
         return;
       }
       const own = { workspaceId, name: workspaceInfo.name, cwd, port: boundPort };
       const status = await Promise.all([getCurrentState(), listOtherWork()]).then(
-        ([state, work]) => {
+        ([state, { work, crews }]) => {
           const otherWork = placeWork(work, state.nodes);
-          return describeFleetServer(own, { ...state, live, otherWork }, true, lang);
+          return describeFleetServer(own, { ...state, live, otherWork, crews }, true, lang);
         },
         (err) => describeSilentServer(own, toProblem(describeFailure(cwd, err).body), true),
       );

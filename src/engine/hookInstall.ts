@@ -154,6 +154,12 @@ const SETUPS: Record<TerminalName, TerminalSetup> = {
   },
 };
 
+/** What people call an agent. One that is not known here keeps the name that others give it. */
+export function nameAgent(id: string): string {
+  const terminal = TERMINALS.find((name) => name === id);
+  return terminal ? SETUPS[terminal].label : id;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -328,11 +334,13 @@ export function planHookFiles(
     const setup = SETUPS[terminal];
     const target =
       scope === "global" ? setup.globalFile() : path.join(root, ...setup.projectFile.split("/"));
-    // Claude Code keeps this file out of commits. The others can be committed, so they carry no
-    // machine path when it can be avoided. A worktree must repeat the main checkout's command word
-    // for word: Claude Code reads both files and only then runs it once.
+    // Claude Code keeps the file of a project out of commits, and nobody commits those in the home
+    // folder. The others can be committed, so they carry no machine path when it can be avoided. A
+    // worktree must repeat the main checkout's command word for word: Claude Code reads both files
+    // and only then runs it once.
+    const canBeCommitted = scope === "project" && terminal !== "claude";
     const prefix =
-      opts.prefix ?? (terminal !== "claude" && isPlanlensOnPath() ? "planlens" : planlensCommand());
+      opts.prefix ?? (canBeCommitted && isPlanlensOnPath() ? "planlens" : planlensCommand());
     const existing = readJsonObject(target);
     const others = mergeHooks(terminal, existing, {});
     const files: HookFile[] = [

@@ -1,9 +1,18 @@
 import type React from "react";
 import { useState } from "react";
-import { describeAgo, describeWork, fill, isInWork, nameSome, nameWork } from "../home";
+import {
+  countCrew,
+  describeAgo,
+  describeWork,
+  fill,
+  isInWork,
+  nameCrew,
+  nameSome,
+  nameWork,
+} from "../home";
 import { type Locale, MESSAGES } from "../i18n";
-import type { MapGap, OtherWork, ReconciledNode } from "../types";
-import { Rows } from "./HomeParts";
+import type { Crew, MapGap, OtherWork, ReconciledNode } from "../types";
+import { Rows, Section } from "./HomeParts";
 import { SMALL_BUTTON } from "./JournalPanel";
 
 const MAX_SHOWN = 6;
@@ -73,6 +82,78 @@ export const WorkList: React.FC<ListProps & { isWhole?: boolean }> = ({
         </button>
       )}
     </div>
+  );
+};
+
+/** What is over is of less interest than what goes on. */
+const MAX_REST = 3;
+
+/**
+ * An agent that leads others: what the owner said to it, who is at what for it, and what came of the
+ * rest. `work`: what is being done for it right now.
+ */
+export const CrewSection: React.FC<ListProps & { crew: Crew }> = ({
+  crew,
+  work,
+  nodes,
+  locale,
+}) => {
+  const t = MESSAGES[locale];
+  const [showsAll, setShowsAll] = useState(false);
+  const labels = {
+    ...{ done: t.crewDone, failed: t.crewFailed },
+    ...{ stopped: t.crewStopped, waiting: t.crewWaiting },
+  };
+  const rest = crew.tasks.flatMap(({ state, ...task }) =>
+    state === "running" ? [] : [{ ...task, state }],
+  );
+  const shown = showsAll ? rest : rest.slice(0, MAX_REST);
+  return (
+    <Section
+      title={nameCrew(crew, locale)}
+      count={crew.tasks.length}
+      action={
+        <span className="caption-5 text-[var(--pl-text-faint)]">{countCrew(crew, locale)}</span>
+      }
+    >
+      {crew.asked && (
+        <p className="caption-4 break-words px-1 text-[var(--pl-text-secondary)]">
+          {fill(t.crewAsked, { text: crew.asked })}
+        </p>
+      )}
+      {work.length > 0 && <WorkList work={work} nodes={nodes} locale={locale} />}
+      {shown.length > 0 && (
+        <Rows>
+          {shown.map(({ title, state, at, result }) => (
+            <li key={`${at} ${title}`} className="flex items-start gap-3 px-4 py-3">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="body-6 break-words text-[var(--pl-text-secondary)]">{title}</p>
+                <p className="caption-5 break-words text-[var(--pl-text-faint)]">
+                  <span
+                    className={
+                      state === "failed" || state === "stopped"
+                        ? "text-[var(--pl-badge-danger-text)]"
+                        : undefined
+                    }
+                  >
+                    {labels[state]}
+                  </span>
+                  {result && ` · ${result}`}
+                </p>
+              </div>
+              <span className="caption-5 shrink-0 text-[var(--pl-text-muted)] tabular-nums">
+                {describeAgo(t, at, locale)}
+              </span>
+            </li>
+          ))}
+        </Rows>
+      )}
+      {shown.length < rest.length && (
+        <button type="button" className={SMALL_BUTTON} onClick={() => setShowsAll(true)}>
+          {fill(t.homeShowRest, { n: rest.length - shown.length })}
+        </button>
+      )}
+    </Section>
   );
 };
 
